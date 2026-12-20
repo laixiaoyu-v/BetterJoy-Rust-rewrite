@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use betterjoy::dsu::{self, Subscription};
 use betterjoy::hid::ControllerManager;
+use betterjoy::xoutput::XboxOutput;
 
 fn main() -> std::io::Result<()> {
     let address = std::env::args()
@@ -29,6 +30,7 @@ fn main() -> std::io::Result<()> {
     let mut buffer = [0u8; 1024];
     let mut last_scan = Instant::now();
     let mut subscriptions: HashMap<std::net::SocketAddr, Subscription> = HashMap::new();
+    let mut xbox_output = XboxOutput::default();
     loop {
         if last_scan.elapsed() >= Duration::from_secs(2) {
             match manager.refresh() {
@@ -39,6 +41,10 @@ fn main() -> std::io::Result<()> {
         }
         for message in manager.poll(Duration::from_millis(1)) {
             eprintln!("{message}");
+        }
+        let controllers = manager.controllers();
+        for message in xbox_output.update(&controllers) {
+            println!("{message}");
         }
 
         match socket.recv_from(&mut buffer) {
@@ -53,7 +59,6 @@ fn main() -> std::io::Result<()> {
                         subscriptions.remove(&peer);
                     }
                 }
-                let controllers = manager.controllers();
                 for bytes in dsu::respond(&request, server_id, &controllers) {
                     let _ = socket.send_to(&bytes, peer);
                 }
@@ -70,7 +75,6 @@ fn main() -> std::io::Result<()> {
 
         subscriptions
             .retain(|_, subscription| subscription.last_seen.elapsed() < Duration::from_secs(5));
-        let controllers = manager.controllers();
         for (peer, subscription) in &subscriptions {
             for controller in controllers.iter().filter(|pad| subscription.wants(pad)) {
                 let counter = (controller.state.motion_timestamp_us / 5_000) as u32;

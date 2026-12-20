@@ -6,6 +6,8 @@ pub mod dsu;
 pub mod hid;
 pub mod imu;
 pub mod report;
+#[cfg(windows)]
+pub mod xoutput;
 
 pub const NINTENDO_VENDOR_ID: u16 = 0x057e;
 pub const PRODUCT_JOY_CON_LEFT: u16 = 0x2006;

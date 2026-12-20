@@ -16,3 +16,6 @@ path = "src/main.rs"
 [dependencies]
 hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
 
+[target.'cfg(windows)'.dependencies]
+vigem-client = "0.1.4"
+
