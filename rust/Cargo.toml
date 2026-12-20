@@ -1,0 +1,17 @@
+[package]
+name = "betterjoy-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Rust rewrite of BetterJoy v7.1 Chinese personal edition"
+license = "MIT"
+
+[lib]
+name = "betterjoy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "betterjoy"
+path = "src/main.rs"
+
+[dependencies]
+
