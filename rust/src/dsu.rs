@@ -12,6 +12,105 @@ pub const PAD_DATA_REQUEST: u32 = 0x0010_0002;
 pub const PAD_DATA_RESPONSE: u32 = 0x0010_0002;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subscription {
+    pub all_pads: bool,
+    pub slots: [bool; 4],
+    pub macs: Vec<[u8; 6]>,
+    pub last_seen: std::time::Instant,
+}
+
+impl Default for Subscription {
+    fn default() -> Self {
+        Self {
+            all_pads: false,
+            slots: [false; 4],
+            macs: Vec::new(),
+            last_seen: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Subscription {
+    pub fn update(&mut self, payload: &[u8]) -> bool {
+        if payload.len() < 8 {
+            return false;
+        }
+        let flags = payload[0];
+        if flags == 0 {
+            self.all_pads = true;
+        } else {
+            if flags & 1 != 0 && payload[1] < 4 {
+                self.slots[payload[1] as usize] = true;
+            }
+            if flags & 2 != 0 {
+                let mac: [u8; 6] = payload[2..8].try_into().unwrap();
+                if !self.macs.contains(&mac) {
+                    self.macs.push(mac);
+                }
+            }
+        }
+        self.last_seen = std::time::Instant::now();
+        true
+    }
+
+    pub fn wants(&self, pad: &ControllerInfo) -> bool {
+        self.all_pads || self.slots[pad.slot as usize] || self.macs.contains(&pad.mac)
+    }
+}
+
+/// Encode BetterJoy's DSU pad report payload for one live controller.
+pub fn pad_data_response(
+    request: &Packet,
+    server_id: u32,
+    pad: &ControllerInfo,
+    packet_counter: u32,
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(75);
+    payload.extend_from_slice(&[
+        pad.slot,
+        if pad.state.connected { 2 } else { 0 },
+        pad.kind.dsu_model(),
+        3,
+    ]);
+    payload.extend_from_slice(&pad.mac);
+    payload.extend_from_slice(&[pad.state.battery, 1]);
+    payload.extend_from_slice(&packet_counter.to_le_bytes());
+
+    // Button flags, d-pad nibble, system buttons and face/shoulder buttons.
+    payload.extend_from_slice(&pad.state.buttons.to_le_bytes());
+    payload.extend_from_slice(&[0, 0]);
+    payload.extend_from_slice(&pad.state.sticks[0].map(axis_to_u8));
+    payload.extend_from_slice(&pad.state.sticks[1].map(axis_to_u8));
+    payload.extend_from_slice(&[0; 4]); // analog d-pad/face buttons
+    payload.extend_from_slice(&[0; 2]); // analog shoulder triggers
+    payload.push(0); // reserved
+    payload.extend_from_slice(&[0; 12]); // two touch points
+    payload.extend_from_slice(&pad.state.motion_timestamp_us.to_le_bytes());
+    for value in [
+        pad.state.accel[1],
+        -pad.state.accel[2],
+        pad.state.accel[0],
+        pad.state.gyro[1],
+        pad.state.gyro[2],
+        pad.state.gyro[0],
+    ] {
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
+
+    encode(&Packet {
+        protocol_version: request.protocol_version.min(MAX_PROTOCOL_VERSION),
+        client_id: server_id,
+        message_type: PAD_DATA_RESPONSE,
+        payload,
+    })
+    .unwrap_or_default()
+}
+
+fn axis_to_u8(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
     pub protocol_version: u16,
     pub client_id: u32,
@@ -187,5 +286,51 @@ mod tests {
             response.payload,
             [MAX_PROTOCOL_VERSION.to_le_bytes().as_slice(), &[0, 0]].concat()
         );
+    }
+
+    #[test]
+    fn subscription_tracks_all_pads_slots_and_macs() {
+        let mut subscription = Subscription::default();
+        assert!(subscription.update(&[1, 2, 1, 2, 3, 4, 5, 6]));
+        let pad = ControllerInfo {
+            slot: 2,
+            kind: crate::controller::ControllerKind::Pro,
+            mac: [1, 2, 3, 4, 5, 6],
+            state: Default::default(),
+        };
+        assert!(subscription.wants(&pad));
+        assert!(!subscription.update(&[1, 2]));
+
+        let mut all_pads = Subscription::default();
+        assert!(all_pads.update(&[0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(all_pads.wants(&pad));
+    }
+
+    #[test]
+    fn pad_data_response_has_valid_framing_and_live_state() {
+        let request = Packet {
+            protocol_version: MAX_PROTOCOL_VERSION,
+            client_id: 7,
+            message_type: PAD_DATA_REQUEST,
+            payload: vec![],
+        };
+        let pad = ControllerInfo {
+            slot: 1,
+            kind: crate::controller::ControllerKind::Pro,
+            mac: [1, 2, 3, 4, 5, 6],
+            state: crate::controller::ControllerState {
+                connected: true,
+                battery: 4,
+                buttons: 0x1234,
+                motion_timestamp_us: 55_000,
+                ..Default::default()
+            },
+        };
+        let packet = decode(&pad_data_response(&request, 99, &pad, 11)).unwrap();
+        assert_eq!(packet.message_type, PAD_DATA_RESPONSE);
+        assert_eq!(packet.client_id, 99);
+        assert_eq!(packet.payload[0..4], [1, 2, 2, 3]);
+        assert_eq!(packet.payload[12..16], 11u32.to_le_bytes());
+        assert_eq!(packet.payload[16..20], 0x1234u32.to_le_bytes());
     }
 }

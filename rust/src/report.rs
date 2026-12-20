@@ -209,7 +209,7 @@ mod tests {
         report[1] = 12;
         report[3] = 0x0c; // A + B
         let sample = 13 + 2 * 12;
-        report[sample..sample + 2].copy_from_slice(&16384i16.to_le_bytes());
+        report[sample..sample + 2].copy_from_slice(&4096i16.to_le_bytes());
         report[sample + 6..sample + 8].copy_from_slice(&100i16.to_le_bytes());
 
         let state = parse_standard_report(&report, ControllerSide::ProController).unwrap();

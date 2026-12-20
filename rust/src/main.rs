@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::net::UdpSocket;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use betterjoy::dsu;
+use betterjoy::dsu::{self, Subscription};
 use betterjoy::hid::ControllerManager;
 
 fn main() -> std::io::Result<()> {
@@ -27,6 +28,7 @@ fn main() -> std::io::Result<()> {
 
     let mut buffer = [0u8; 1024];
     let mut last_scan = Instant::now();
+    let mut subscriptions: HashMap<std::net::SocketAddr, Subscription> = HashMap::new();
     loop {
         if last_scan.elapsed() >= Duration::from_secs(2) {
             match manager.refresh() {
@@ -45,7 +47,14 @@ fn main() -> std::io::Result<()> {
                     Ok(packet) => packet,
                     Err(_) => continue,
                 };
-                for bytes in dsu::respond(&request, server_id, &manager.controllers()) {
+                if request.message_type == dsu::PAD_DATA_REQUEST {
+                    let subscription = subscriptions.entry(peer).or_default();
+                    if !subscription.update(&request.payload) {
+                        subscriptions.remove(&peer);
+                    }
+                }
+                let controllers = manager.controllers();
+                for bytes in dsu::respond(&request, server_id, &controllers) {
                     let _ = socket.send_to(&bytes, peer);
                 }
             }
@@ -56,6 +65,23 @@ fn main() -> std::io::Result<()> {
                 continue
             }
             Err(error) => return Err(error),
+        }
+
+        subscriptions
+            .retain(|_, subscription| subscription.last_seen.elapsed() < Duration::from_secs(5));
+        let controllers = manager.controllers();
+        for (peer, subscription) in &subscriptions {
+            for controller in controllers.iter().filter(|pad| subscription.wants(pad)) {
+                let counter = (controller.state.motion_timestamp_us / 5_000) as u32;
+                let request = dsu::Packet {
+                    protocol_version: dsu::MAX_PROTOCOL_VERSION,
+                    client_id: 0,
+                    message_type: dsu::PAD_DATA_REQUEST,
+                    payload: Vec::new(),
+                };
+                let bytes = dsu::pad_data_response(&request, server_id, controller, counter);
+                let _ = socket.send_to(&bytes, peer);
+            }
         }
         thread::yield_now();
     }
