@@ -4,6 +4,7 @@
 pub mod controller;
 pub mod dsu;
 pub mod imu;
+pub mod report;
 
 pub const NINTENDO_VENDOR_ID: u16 = 0x057e;
 pub const PRODUCT_JOY_CON_LEFT: u16 = 0x2006;
