@@ -62,7 +62,8 @@ fn main() -> std::io::Result<()> {
                 if error.kind() == std::io::ErrorKind::WouldBlock
                     || error.kind() == std::io::ErrorKind::TimedOut =>
             {
-                continue
+                // Keep the loop moving so active DSU subscriptions receive
+                // reports even when no new request arrives this tick.
             }
             Err(error) => return Err(error),
         }

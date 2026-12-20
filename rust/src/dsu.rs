@@ -54,7 +54,9 @@ impl Subscription {
     }
 
     pub fn wants(&self, pad: &ControllerInfo) -> bool {
-        self.all_pads || self.slots[pad.slot as usize] || self.macs.contains(&pad.mac)
+        self.all_pads
+            || self.slots.get(pad.slot as usize).copied().unwrap_or(false)
+            || self.macs.contains(&pad.mac)
     }
 }
 
