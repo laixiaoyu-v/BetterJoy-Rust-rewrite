@@ -76,13 +76,64 @@ pub fn pad_data_response(
     payload.extend_from_slice(&[pad.state.battery, 1]);
     payload.extend_from_slice(&packet_counter.to_le_bytes());
 
-    // Button flags, d-pad nibble, system buttons and face/shoulder buttons.
-    payload.extend_from_slice(&pad.state.buttons.to_le_bytes());
-    payload.extend_from_slice(&[0, 0]);
+    let buttons = pad.state.buttons;
+    let pressed = |index: u8| buttons & (1 << index) != 0;
+    let mut flags = 0u8;
+    if pressed(0) {
+        flags |= 0x40;
+    }
+    if pressed(1) {
+        flags |= 0x20;
+    }
+    if pressed(2) {
+        flags |= 0x80;
+    }
+    if pressed(3) {
+        flags |= 0x10;
+    }
+    if pressed(9) {
+        flags |= 0x01;
+    }
+    if pressed(8) {
+        flags |= 0x08;
+    }
+    if pressed(10) {
+        flags |= 0x02;
+    }
+    if pressed(17) {
+        flags |= 0x04;
+    }
+    payload.push(flags);
+
+    let mut face = 0u8;
+    for (index, mask) in [(15, 0x80), (13, 0x40), (14, 0x20), (16, 0x10)] {
+        if pressed(index) {
+            face |= mask;
+        }
+    }
+    if pressed(18) || pressed(11) {
+        face |= 0x04;
+    }
+    if pressed(19) || pressed(12) {
+        face |= 0x08;
+    }
+    payload.extend_from_slice(&[face, u8::from(pressed(7)), u8::from(pressed(6))]);
     payload.extend_from_slice(&pad.state.sticks[0].map(axis_to_u8));
     payload.extend_from_slice(&pad.state.sticks[1].map(axis_to_u8));
-    payload.extend_from_slice(&[0; 4]); // analog d-pad/face buttons
-    payload.extend_from_slice(&[0; 2]); // analog shoulder triggers
+    payload.extend_from_slice(&[
+        bool_to_u8(pressed(2)),
+        bool_to_u8(pressed(0)),
+        bool_to_u8(pressed(1)),
+        bool_to_u8(pressed(3)),
+        bool_to_u8(pressed(15)),
+        bool_to_u8(pressed(13)),
+        bool_to_u8(pressed(14)),
+        bool_to_u8(pressed(16)),
+        bool_to_u8(pressed(18) || pressed(11)),
+        bool_to_u8(pressed(12) || pressed(19)),
+        bool_to_u8(pressed(19) || pressed(12)),
+        bool_to_u8(pressed(18) || pressed(11)),
+    ]);
     payload.push(0); // reserved
     payload.extend_from_slice(&[0; 12]); // two touch points
     payload.extend_from_slice(&pad.state.motion_timestamp_us.to_le_bytes());
@@ -108,6 +159,14 @@ pub fn pad_data_response(
 
 fn axis_to_u8(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn bool_to_u8(value: bool) -> u8 {
+    if value {
+        0xff
+    } else {
+        0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,6 +390,6 @@ mod tests {
         assert_eq!(packet.client_id, 99);
         assert_eq!(packet.payload[0..4], [1, 2, 2, 3]);
         assert_eq!(packet.payload[12..16], 11u32.to_le_bytes());
-        assert_eq!(packet.payload[16..20], 0x1234u32.to_le_bytes());
+        assert_eq!(packet.payload[16..20], [0x81, 0x08, 0, 0]);
     }
 }
