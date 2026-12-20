@@ -43,7 +43,7 @@ pub fn decode(bytes: &[u8]) -> Result<Packet, PacketError> {
     if bytes.len() < HEADER_LEN + 4 {
         return Err(PacketError::TooShort);
     }
-    if &bytes[0..4] != b"DSUC" {
+    if &bytes[0..4] != b"DSUC" && &bytes[0..4] != b"DSUS" {
         return Err(PacketError::BadMagic);
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
