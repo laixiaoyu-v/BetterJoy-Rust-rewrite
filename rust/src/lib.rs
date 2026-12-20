@@ -3,6 +3,7 @@
 
 pub mod controller;
 pub mod dsu;
+pub mod hid;
 pub mod imu;
 pub mod report;
 
