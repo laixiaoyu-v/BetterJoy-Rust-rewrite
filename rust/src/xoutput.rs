@@ -37,12 +37,8 @@ impl XboxOutput {
                     continue;
                 }
                 match attach(controller.slot) {
-                    Ok(target) => {
-                        self.pads.push(VirtualPad {
-                            slot: controller.slot,
-                            target,
-                            last_report: None,
-                        });
+                    Ok(pad) => {
+                        self.pads.push(pad);
                         self.retry_after = None;
                         messages.push(format!(
                             "已为控制器 {} 创建虚拟 Xbox 360 手柄。",
