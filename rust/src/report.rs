@@ -221,6 +221,20 @@ mod tests {
     }
 
     #[test]
+    fn decodes_right_joycon_face_layout_and_right_stick() {
+        let mut report = neutral_report();
+        report[3] = 0x0e; // B, A, and X on the right Joy-Con
+        report[9..12].copy_from_slice(&[0xff, 0x0f, 0xff]);
+
+        let state = parse_standard_report(&report, ControllerSide::RightJoyCon).unwrap();
+        assert!(state.buttons & (1 << Button::DpadDown as u8) != 0);
+        assert!(state.buttons & (1 << Button::DpadRight as u8) != 0);
+        assert!(state.buttons & (1 << Button::DpadUp as u8) != 0);
+        assert!(state.sticks[1][0] > 0.99);
+        assert_eq!(state.sticks[0], [0.5, 0.5]);
+    }
+
+    #[test]
     fn rejects_short_or_unrecognized_reports() {
         assert_eq!(
             parse_standard_report(&[0; 4], ControllerSide::LeftJoyCon),

@@ -31,6 +31,7 @@ fn main() -> std::io::Result<()> {
     let mut last_scan = Instant::now();
     let mut subscriptions: HashMap<std::net::SocketAddr, Subscription> = HashMap::new();
     let mut xbox_output = XboxOutput::default();
+    let mut last_diagnostics = Instant::now();
     loop {
         if last_scan.elapsed() >= Duration::from_secs(2) {
             match manager.refresh() {
@@ -45,6 +46,22 @@ fn main() -> std::io::Result<()> {
         let controllers = manager.controllers();
         for message in xbox_output.update(&controllers) {
             println!("{message}");
+        }
+        if last_diagnostics.elapsed() >= Duration::from_secs(2) {
+            for (controller, diagnostics) in controllers.iter().zip(manager.diagnostics()) {
+                println!(
+                    "诊断 slot={} connected={} reports={} invalid={} report_id={:?} buttons=0x{:05X} sticks={:?} battery={}/4",
+                    controller.slot,
+                    controller.state.connected,
+                    diagnostics.reports_received,
+                    diagnostics.invalid_reports,
+                    diagnostics.last_report_id,
+                    controller.state.buttons,
+                    controller.state.sticks,
+                    controller.state.battery,
+                );
+            }
+            last_diagnostics = Instant::now();
         }
 
         match socket.recv_from(&mut buffer) {

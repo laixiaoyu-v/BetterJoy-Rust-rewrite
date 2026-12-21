@@ -27,6 +27,17 @@ pub struct ConnectedController {
     side: ControllerSide,
     device: HidDevice,
     packet_counter: u8,
+    reports_received: u64,
+    invalid_reports: u64,
+    last_report_id: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControllerDiagnostics {
+    pub slot: u8,
+    pub reports_received: u64,
+    pub invalid_reports: u64,
+    pub last_report_id: Option<u8>,
 }
 
 pub struct ControllerManager {
@@ -132,6 +143,9 @@ impl ControllerManager {
                 side,
                 device,
                 packet_counter: 0,
+                reports_received: 0,
+                invalid_reports: 0,
+                last_report_id: None,
             });
         }
         Ok(messages)
@@ -146,13 +160,17 @@ impl ControllerManager {
             let mut report = [0u8; 64];
             match controller.device.read_timeout(&mut report, timeout_ms) {
                 Ok(0) => {}
-                Ok(length) => match parse_standard_report(&report[..length], controller.side) {
-                    Ok(state) => {
-                        controller.info.state = state;
-                        controller.packet_counter = controller.packet_counter.wrapping_add(1);
+                Ok(length) => {
+                    controller.last_report_id = report.first().copied();
+                    match parse_standard_report(&report[..length], controller.side) {
+                        Ok(state) => {
+                            controller.info.state = state;
+                            controller.packet_counter = controller.packet_counter.wrapping_add(1);
+                            controller.reports_received += 1;
+                        }
+                        Err(_) => controller.invalid_reports += 1,
                     }
-                    Err(_) => {}
-                },
+                }
                 Err(error) => {
                     messages.push(format!("手柄已断开：{error}"));
                     dropped.push(controller.path.clone());
@@ -173,6 +191,18 @@ impl ControllerManager {
         self.connected
             .iter()
             .map(|controller| controller.info.clone())
+            .collect()
+    }
+
+    pub fn diagnostics(&self) -> Vec<ControllerDiagnostics> {
+        self.connected
+            .iter()
+            .map(|controller| ControllerDiagnostics {
+                slot: controller.info.slot,
+                reports_received: controller.reports_received,
+                invalid_reports: controller.invalid_reports,
+                last_report_id: controller.last_report_id,
+            })
             .collect()
     }
 }
