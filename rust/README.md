@@ -1,27 +1,44 @@
 # BetterJoy Rust 重写
 
-这是 `laixiaoyu-v/BetterJoy-v7.1-zh-personal` 的 Rust 重写工作区。目标平台为 Windows，目标功能包括 Joy-Con / Pro / SNES 手柄 HID 接入、XInput / DS4 虚拟手柄、DSU 体感服务、陀螺仪映射和中文界面。
+这是 BetterJoy v7.1 中文个人修改版的 Rust 重写工作区，目标平台为 Windows x64。目标功能包括 Joy-Con / Pro / SNES 手柄 HID 接入、XInput / DS4 虚拟手柄、DSU 体感服务、陀螺仪映射和中文界面。
 
 ## 当前进度
 
-当前目录是第一阶段的可移植核心，不是完整替代品：
+Rust 核心原型已包含：
 
-- 规范化手柄与 IMU 状态类型。
-- Madgwick IMU 姿态滤波器。
-- DSU/Cemuhook UDP 包编解码、CRC-32 校验、版本协商和端口查询响应。
-- 一个可运行的 UDP 版本协商服务；当前还没有硬件后端，因此不会报告真实手柄或推送体感数据。
+- Nintendo Switch 手柄 HID 枚举、基础初始化和标准输入报告读取。
+- Joy-Con / Pro 按键、摇杆、电量和 IMU 基础解码。
+- DSU/Cemuhook UDP 包编解码、查询、订阅和数据推送。
+- ViGEmBus Xbox 360 虚拟手柄输出与基础按键/摇杆映射。
+- 运行时诊断日志和 Windows x64 CI 构建。
 
-后续实现顺序：Windows HID 枚举与 Joy-Con 报告解析 → XInput/DS4 虚拟输出 → DSU 实时数据订阅 → 配置/按键映射 → 中文 GUI。硬件部分需要选定并验证 Rust HID 与 ViGEm 接口，再将设备轮询和输出后端接到 `ControllerState`。
+目前仍未完成真实手柄与游戏端验收；摇杆/IMU 校准、左右 Joy-Con 合并、震动、DS4、设置迁移和 GUI 仍在后续计划中。原项目采用 MIT 许可；请同时遵守仓库 `LICENSE` 和第三方依赖许可。
 
-## 构建与运行
+## Windows x64 硬件试用
 
-需要安装 Rust stable 工具链：
+需要 Windows x64。Xbox 虚拟手柄输出需要安装 ViGEmBus；DSU 服务可在没有 ViGEmBus 时启动，但 Xbox 输出会报错并定时重试。通过最新成功的 **Rust CI** 运行下载 `betterjoy-rust-windows-x64` artifact，其中包含 `betterjoy.exe`。
+
+在 PowerShell 中切换到解压目录后启动：
 
 ```powershell
-cargo test
-cargo run -- 127.0.0.1:26760
+$exe = Join-Path (Get-Location) 'betterjoy.exe'
+& $exe
 ```
 
-监听地址可以作为第一个参数传入。默认端口为 Cemuhook 常用端口 `26760`。
+可用第一个参数覆盖 DSU 监听地址，默认是 `127.0.0.1:26760`：
 
-原项目为 BetterJoy v7.1 中文个人修改版，源代码采用 MIT 许可；请同时遵守原仓库的 `LICENSE` 和第三方依赖许可。
+```powershell
+& $exe '127.0.0.1:26760'
+```
+
+连接一个 Pro Controller 或单个 Joy-Con 后，控制台每两秒输出诊断信息，包括 HID 报告 ID、有效/无效报告数、按键位图、归一化摇杆值和电量。`report_id=Some(48)` 表示标准 `0x30` 报告。
+
+### 首轮检查
+
+1. 确认控制台报告检测到手柄，并出现创建虚拟 Xbox 360 手柄的消息。
+2. 打开 Windows“设置 USB 游戏控制器”，检查虚拟手柄按键和摇杆是否随实体手柄变化。
+3. 确认有效报告计数持续增加，按键、摇杆和电量读数会响应操作。
+4. 如使用 DSU 客户端，订阅 `127.0.0.1:26760`，检查按键、摇杆和体感数据。
+5. 拔下并重新连接手柄，记录虚拟设备是否正常移除和重建。
+
+反馈问题时请提供手柄型号、USB/蓝牙连接方式、相关控制台诊断行和通过/失败的检查项；不要附带与问题无关的个人网络信息。
