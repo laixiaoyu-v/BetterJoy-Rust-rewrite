@@ -10,15 +10,21 @@ BetterJoy-Rust-rewrite 使用原生 Win32 界面（不依赖 .NET 或外部 GUI 
 
 ## 运行界面
 
-以下截图来自实际运行的 release 构建（Windows 11，DWM Acrylic 背景与圆角阴影）：
+以下截图来自实际运行的 release 构建（Windows 11）：界面启用了 DWM Acrylic 毛玻璃背景、圆角与阴影，玻璃底色会随窗口后方的桌面壁纸变化。同一窗口在三种壁纸下的效果：
 
-| 收起状态（主界面） | 展开配置面板 |
+| 彩色壁纸 | 深色壁纸 | 浅色壁纸 |
+| --- | --- | --- |
+| ![主界面 - 彩色壁纸](docs/images/acrylic-color.png) | ![主界面 - 深色壁纸](docs/images/acrylic-dark.png) | ![主界面 - 浅色壁纸](docs/images/acrylic-light.png) |
+
+展开配置面板后的 Acrylic 效果（彩色壁纸 / 深色壁纸）：
+
+| 配置面板 · 彩色壁纸 | 配置面板 · 深色壁纸 |
 | --- | --- |
-| ![主界面](docs/images/main-window.png) | ![配置面板](docs/images/config-panel.png) |
+| ![配置面板 - 彩色壁纸](docs/images/config-panel-color.png) | ![配置面板 - 深色壁纸](docs/images/config-panel-dark.png) |
 
 展开配置面板并滚动到体感输出与特殊按键映射区域：
 
-![体感输出与特殊按键映射](docs/images/config-gyro-mapping.png)
+![体感输出与特殊按键映射](docs/images/config-mapping-color.png)
 
 ## 功能亮点
 
