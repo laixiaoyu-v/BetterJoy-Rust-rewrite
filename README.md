@@ -1,122 +1,137 @@
-<p align="center">
-  <img src="title.png">
-</p>
+# BetterJoy Rust 重置版
 
-# BetterJoy v7.0
-Allows the Nintendo Switch Pro Controller, Joycons, and Switch SNES controller to be used with [Cemu](http://cemu.info/) using [Cemuhook](https://sshnuke.net/cemuhook/), [Citra](https://citra-emu.org/), [Dolphin](https://dolphin-emu.org/), [Yuzu](https://yuzu-emu.org/), and system-wide with generic XInput support.
+> 基于 BetterJoy v7.1 中文个人修改版的个人 Rust 重写项目，目标平台为 Windows x64。
 
-> **Rust Windows x64 rewrite:** this branch also contains the ongoing rewrite in [`rust/`](rust/). Its build, installation, configuration, and current limitations are documented in [`rust/README.md`](rust/README.md). The legacy C# instructions below refer to the original BetterJoy release.
+BetterJoy Rust 重置版使用原生 Win32 界面（不依赖 .NET 或外部 GUI 框架），把手柄 HID 接入、Xbox 360 虚拟手柄、DSU 体感服务、体感映射、配置方案和安装包整合到单文件 `betterjoy.exe` 中。
 
-It also allows using the gyro to control your mouse and remap the special buttons (SL, SR, Capture) to key bindings of your choice.
+[下载最新版本](https://github.com/laixiaoyu-v/BetterJoy-v7.1-zh-personal/releases/latest) · [详细文档](rust/README.md)
 
-If anyone would like to donate (for whatever reason), [you can do so here](https://www.paypal.me/DavidKhachaturov/5). 
+> 这是个人维护的非官方重写版，并非 Davidobot 官方 BetterJoy 发布版本。
 
-#### Personal note
-Thank you for using my software and all the constructive feedback I've been getting about it. I started writing this project a while back and have since then learnt a lot more about programming and software development in general. I don't have too much time to work on this project, but I will try to fix bugs when and if they arise. Thank you for your patience in that regard too!
+## 功能亮点
 
-It's been quite a wild ride, with nearly **590k** (!!) official download on GitHub and probably many more through the nightlies. I think this project was responsible for both software jobs I landed so far, so I am quite proud of it.
+- **手柄接入**：Nintendo Switch Pro Controller HID 枚举、初始化、热插拔通知与被动扫描；解码按键、摇杆、电量与 IMU 数据。
+- **虚拟 Xbox 360 手柄**：通过 ViGEmBus 输出 Xbox 360 手柄，支持按键/摇杆映射、A/B 与 X/Y 交换、HD 震动频率与实体手柄震动回传。
+- **DSU/Cemuhook 体感服务**：支持 UDP 查询、订阅与手柄/体感数据推送，可配合 Cemu 等模拟器使用。
+- **体感输出与校准**：关闭 / 鼠标 / 左摇杆 / 右摇杆四种模式，支持灵敏度调节、Madgwick AHRS、自动校准以及重新居中/激活触发映射。
+- **特殊按键映射**：Capture、Home 等按键可映射为键盘按键、鼠标按钮或手柄按钮位，界面支持按键捕获和下拉选择。
+- **HidGuardian 支持**：连接后可通过 HidGuardian 自动屏蔽实体手柄，仅保留虚拟手柄。
+- **配置与方案管理**：使用 `betterjoy.toml` 保存全部设置，支持多个配置方案的新增、重命名、删除、切换与应用。
+- **原生中文界面**：四个手柄槽位、日志框、可滚动配置表格、四选项卡体感模式选择；Windows 11 上使用 DWM Acrylic 毛玻璃背景、圆角与阴影，自绘标题栏仅保留最小化与关闭按钮。
 
-### Screenshot
-![Example](https://user-images.githubusercontent.com/16619943/67919451-bf8e5680-fb76-11e9-995e-7193b87548e1.png)
+## 下载与安装
 
-# Downloads
-For the original C# release, go to the [Releases tab](https://github.com/Davidobot/BetterJoy/releases/). The Rust Windows x64 rewrite is in [`rust/`](rust/); its current CI artifacts and setup steps are documented in [`rust/README.md`](rust/README.md).
+前往 [Releases](https://github.com/laixiaoyu-v/BetterJoy-v7.1-zh-personal/releases) 页面下载最新版本：
 
-# How to use
-1. Install drivers
-    1. Read the READMEs (they're there for a reason!)
-    1. Run *Drivers/ViGEmBus_Setup_1.16.116.exe*
-    1. Restart your computer
-2. Run *BetterJoyForCemu.exe* 
-    1. Run as Administrator if your keyboard/mouse button mappings don't work
-3. Connect your controllers.
-4. Start Cemu and ensure CemuHook has the controller selected.
-    1. If using Joycons, CemuHook will detect two controllers - each will give all buttons, but choosing one over the other just chooses preference for which hand to use for gyro controls.
-5. Go into *Input Settings*, choose XInput as a source and assign buttons normally.
-    1. If you don't want to do this for some reason, just have one input profile set up with *Wii U Gamepad* as the controller and enable "Also use for buttons/axes" under *GamePad motion source*. **This is no longer required as of version 3**
-    2. Turn rumble up to 70-80% if you want rumble.
+| 文件 | 说明 |
+| --- | --- |
+| `betterjoy-rust-windows-x64-setup.exe` | Inno Setup 安装程序，推荐普通用户使用；安装/升级/卸载会保留已有配置 |
+| `betterjoy-rust-windows-x64.zip` | 便携包，包含 `betterjoy.exe`、示例 `betterjoy.toml`、`README.md` 与 `LICENSE` |
+| `betterjoy.exe` | 单文件可执行程序，可直接运行 |
 
-* As of version 3, you can use the pro controller and Joycons as normal xbox controllers on your PC - try it with Steam!
+运行前请确认：
 
-# More Info
-Check out the [wiki](https://github.com/Davidobot/BetterJoy/wiki)! There, you'll find all sorts of goodness such as the changelog, description of app settings, the FAQ and Problems page, and info on how to make BetterJoy work with Steam *better*.
+- 系统为 Windows x64。
+- 虚拟 Xbox 360 手柄需要安装 [ViGEmBus](https://github.com/nefarius/ViGEmBus) 驱动。
+- 如需自动屏蔽实体手柄，需要安装并运行 HidCerberus 服务。
+- Windows 11 的 Acrylic 透明效果需要系统开启透明效果；不支持时会自动回退为纯浅色背景。
 
-# Connecting and Disconnecting the Controller
-## Bluetooth Mode
- * Hold down the small button (sync) on the top of the controller for 5 seconds - this puts the controller into broadcasting mode.
- * Search for it in your bluetooth settings and pair normally.
- * To disconnect the controller - hold the home button (or capture button) down for 2 seconds (or press the sync button). To reconnect - press any button on your controller.
+## 快速开始
 
-## USB Mode
- * Plug the controller into your computer.
- 
-## Disconnecting \[Windows 10]
-1. Go into "Bluetooth and other devices settings"
-1. Under the first category "Mouse, keyboard, & pen", there should be the pro controller.
-1. Click on it and a "Remove" button will be revealed.
-1. Press the "Remove" button
+1. 下载并安装/解压最新版本。
+2. 将 Pro Controller 通过 USB 或蓝牙连接到电脑。
+3. 运行 `betterjoy.exe`。程序默认读取同目录的 `betterjoy.toml`，文件不存在时使用默认配置。
+4. 在右侧配置面板中调整设置，点击“应用配置”保存并生效。
+5. 在游戏或模拟器中选择虚拟 Xbox 手柄，或连接 DSU/Cemuhook 服务。
 
-# Building
+也可以从命令行指定配置或监听地址：
 
-## Rust Windows x64 rewrite
+```powershell
+betterjoy.exe
+betterjoy.exe '127.0.0.1:26760'
+betterjoy.exe --config .\betterjoy.toml
+betterjoy.exe --write-default-config .\betterjoy.toml
+betterjoy.exe --help
+```
 
-The Rust rewrite is in `rust/` and builds as native Windows x64. Install the stable Rust toolchain and a Visual Studio C++ Build Tools workload (MSVC linker), then run:
+## 配置文件
+
+配置文件为 UTF-8 编码的 `key=value` 文本（每行一个键，不是分段 TOML 语法）。空行、`#` 注释、未知键以及不含 `=` 的行会被忽略；缺失键使用默认值；重复键以最后一个合法值为准。
+
+常用配置项：
+
+| 键 | 说明 |
+| --- | --- |
+| `dsu_listen_address` | DSU UDP 监听地址，例如 `127.0.0.1:26760` |
+| `enable_dsu` | 启用 DSU/Cemuhook 服务（默认 `true`） |
+| `enable_xbox_output` | 启用虚拟 Xbox 360 手柄输出（默认 `true`） |
+| `enable_rumble`、`low_freq_rumble`、`high_freq_rumble` | 震动回传与 HD 震动频率 |
+| `swap_ab`、`swap_xy` | 交换虚拟手柄 A/B、X/Y |
+| `passive_scan`、`start_in_tray` | 自动发现手柄、启动时最小化到托盘 |
+| `gyro_output_mode` | 体感输出：`none` / `mouse` / `joy_left` / `joy_right`（默认 `joy_right`） |
+| `gyro_mouse_sensitivity_x/y`、`gyro_stick_sensitivity_x/y`、`gyro_stick_reduction` | 体感灵敏度与摇杆缩减系数 |
+| `use_filtered_imu`、`ahrs_beta` | 融合姿态与 AHRS 参数 |
+| `hide_physical_controller` | 通过 HidGuardian 自动屏蔽实体手柄（需要 HidCerberus） |
+| `home_led_on`、`use_incremental_lights` | Pro 手柄 LED 设置 |
+| `auto_power_off`、`power_off_inactivity`、`home_long_power_off` | 自动关机策略 |
+| `capture`、`home`、`reset_mouse`、`active_gyro` | 特殊按键映射：`0` 禁用、`key_<VK>`、`mse_<0..5>`、`joy_<0..31>` |
+| `enable_diagnostics`、`show_log`、`diagnostics_interval_ms` | 周期诊断日志、主界面日志框与诊断间隔 |
+
+配置方案保存在配置文件旁的 `betterjoy-profiles/` 目录；体感自动校准结果按手柄 MAC 保存到 `imu-calibration.csv`。完整配置说明见 [`rust/README.md`](rust/README.md)。
+
+## 构建
+
+需要 Windows x64、稳定版 Rust 工具链（`x86_64-pc-windows-msvc`）、Visual Studio C++ 生成工具（MSVC 链接器）以及 Windows SDK（`build.rs` 使用 `rc.exe` 嵌入图标与位图资源）。
 
 ```powershell
 cd rust
 cargo fmt --all -- --check
+cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 cargo test --all-targets --target x86_64-pc-windows-msvc
 cargo build --release --target x86_64-pc-windows-msvc
 ```
 
-The `betterjoy.exe` executable includes its application icon and main-window settings panel. The Rust hardware trial, settings, and current limitations are documented in [`rust/README.md`](rust/README.md); Windows x64 CI also packages a zip and installer.
+生成的可执行文件位于 `rust/target/x86_64-pc-windows-msvc/release/betterjoy.exe`。
 
-## Visual Studio (IDE)
+## 项目结构
 
-1. If you didn't already, install **Visual Studio Community 2019** via
-   [the official guide](https://docs.microsoft.com/en-us/visualstudio/install/install-visual-studio?view=vs-2019).
-   When asked about the workloads, select **.NET Desktop Development**.
-2. Get the code project via Git or by using the *Download ZIP* button.
-3. Open Visual Studio Community and open the solution file (*BetterJoy.sln*).
-4. Open the NuGet manager via *Tools > NuGet Package Manager > Package Manager Settings*.
-5. You should have a warning mentioning *restoring your packages*. Click on the **Restore** button.
-6. You can now run and build BetterJoy.
+```text
+rust/            Rust 实现：HID、XInput 输出、DSU、体感、配置、Win32 主界面
+  src/
+  Icons/         应用图标与界面位图资源
+  build.rs       嵌入图标与位图资源
+  README.md      详细功能、配置与限制说明
+installer/       Inno Setup 安装脚本与简体中文语言文件
+.github/         GitHub Actions 工作流
+```
 
-## Visual Studio Build Tools (CLI)
-1. Download **Visual Studio Build Tools** via
-   [the official link](https://visualstudio.microsoft.com/it/downloads/#build-tools-for-visual-studio-2019).
-2. Install **NuGet** by following
-   [the official guide](https://docs.microsoft.com/en-us/nuget/install-nuget-client-tools#nugetexe-cli).
-   You should follow the section for ***nuget.exe***.
-   Verify that you can run `nuget` from your favourite terminal.
-3. Get the code project via Git or by using the *Download ZIP* button.
-4. Open a terminal (*cmd*, *PowerShell*, ...) and enter the folder with the source code.
-5. Restore the NuGet dependencies by running: `nuget restore`
-6. Now build the app with MSBuild:
-   ```
-   msbuild .\BetterJoy.sln -p:Configuration=CONFIGURATION -p:Platform=PLATFORM -t:Rebuild
-   ```
-   The available values for **CONFIGURATION** are *Release* and *Debug*.
-   The available values for **PLATFORM** are *x86* and *x64* (you want the latter 99.99% of the time).
-7. You have now built the app. See the next section for locating the binaries.
+仓库中原有的 C# 工程文件仅作为上游参考保留，当前维护的版本位于 `rust/`。
 
-## Binaries location
-The built binaries are located under
+## CI 与发布
 
-*BetterJoyForCemu\bin\PLATFORM\CONFIGURATION*
+`.github/workflows/rust.yml` 在推送 `rust-rewrite` 分支、推送 `v*` 标签、Pull Request 或手动触发时运行：
 
-where `PLATFORM` and `CONFIGURATION` are the one provided at build time. 
+- 执行 `cargo fmt --all -- --check`、Clippy（`-D warnings`）、全部测试与 release 构建；
+- 打包 Windows x64 ZIP（`betterjoy.exe`、示例 `betterjoy.toml`、`README.md`、`LICENSE`）；
+- 使用 Inno Setup 编译安装程序，并执行安装、升级、卸载冒烟测试；
+- 上传单文件 EXE、ZIP 包与安装程序三个 artifact；
+- 推送 `v*` 标签时，自动将上述构建成品发布到 GitHub Releases。
 
-# Acknowledgements
-A massive thanks goes out to [rajkosto](https://github.com/rajkosto/) for putting up with 17 emails and replying very quickly to my silly queries. The UDP server is also mostly taken from his [ScpToolkit](https://github.com/rajkosto/ScpToolkit) repo.
+## 当前限制
 
-Also I am very grateful to [mfosse](https://github.com/mfosse/JoyCon-Driver) for pointing me in the right direction and to [Looking-Glass](https://github.com/Looking-Glass/JoyconLib) without whom I would not be able to figure anything out. (being honest here - the joycon code is his)
+- 手柄 HID 接入目前仅支持 Pro Controller；Joy-Con 左右合并、SNES/N64 手柄与 DualShock 4 虚拟输出尚未移植。
+- 体感与震动功能仍需在真实手柄和游戏中进一步验收。
+- 虚拟 Xbox 手柄依赖 ViGEmBus；HidGuardian 自动屏蔽依赖 HidCerberus 服务。
+- Acrylic 效果仅在支持的系统与开启透明效果时生效，否则回退为纯浅色背景。
 
-Many thanks to [nefarius](https://github.com/ViGEm/ViGEmBus) for his ViGEm project! Apologies and appreciation go out to [epigramx](https://github.com/epigramx), creator of *WiimoteHook*, for giving me the driver idea and for letting me keep using his installation batch script even though I took it without permission. Thanks go out to [MTCKC](https://github.com/MTCKC/ProconXInput) for inspiration and batch files.
+## 致谢与许可
 
-A last thanks goes out to [dekuNukem](https://github.com/dekuNukem/Nintendo_Switch_Reverse_Engineering) for his documentation, especially on the SPI calibration data and the IMU sensor notes!
+本项目基于 [Davidobot/BetterJoy](https://github.com/Davidobot/BetterJoy) 及其 v7.1 中文个人修改版进行 Rust 重写，沿用 MIT 许可，详见仓库 [`LICENSE`](LICENSE)。
 
-Massive *thank you* to **all** code contributors!
+感谢原项目作者与贡献者，以及以下项目/资料提供的帮助：
 
-Icons (modified): "[Switch Pro Controller](https://thenounproject.com/term/nintendo-switch/930119/)", "[
-Switch Detachable Controller Left](https://thenounproject.com/remsing/uploads/?i=930115)", "[Switch Detachable Controller Right](https://thenounproject.com/remsing/uploads/?i=930121)" icons by Chad Remsing from [the Noun Project](http://thenounproject.com/). [Super Nintendo Controller](https://thenounproject.com/themizarkshow/collection/vectogram/?i=193592) icon by Mark Davis from the [the Noun Project](http://thenounproject.com/); icon modified by [Amy Alexander](https://www.linkedin.com/in/-amy-alexander/).
+- [rajkosto/ScpToolkit](https://github.com/rajkosto/ScpToolkit)：DSU/UDP 服务参考
+- [mfosse/JoyCon-Driver](https://github.com/mfosse/JoyCon-Driver)、[Looking-Glass/JoyconLib](https://github.com/Looking-Glass/JoyconLib)：Joy-Con 协议研究
+- [nefarius/ViGEmBus](https://github.com/nefarius/ViGEmBus)：虚拟 Xbox 手柄驱动
+- [dekuNukem/Nintendo_Switch_Reverse_Engineering](https://github.com/dekuNukem/Nintendo_Switch_Reverse_Engineering)：Switch 手柄逆向资料
+- 图标原作者 Chad Remsing、Mark Davis、Amy Alexander（来自 The Noun Project，已修改）
