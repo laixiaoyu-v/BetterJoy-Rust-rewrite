@@ -1,27 +1,6 @@
 use std::net::SocketAddr;
 
-/// Controller families supported by the original BetterJoy project.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControllerKind {
-    JoyConLeft,
-    JoyConRight,
-    Pro,
-    Snes,
-    ThirdParty,
-}
-
-impl ControllerKind {
-    pub fn dsu_model(self) -> u8 {
-        match self {
-            Self::JoyConLeft => 3,
-            Self::JoyConRight => 4,
-            Self::Pro => 2,
-            Self::Snes | Self::ThirdParty => 0,
-        }
-    }
-}
-
-/// Normalized input and motion state shared by HID, XInput/DS4 and DSU backends.
+/// Normalized input and motion state shared by HID, Xbox and DSU backends.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControllerState {
     pub connected: bool,
@@ -57,7 +36,6 @@ impl Default for ControllerState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControllerInfo {
     pub slot: u8,
-    pub kind: ControllerKind,
     pub mac: [u8; 6],
     pub state: ControllerState,
 }

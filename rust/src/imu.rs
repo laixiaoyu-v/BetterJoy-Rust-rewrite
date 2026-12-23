@@ -1,6 +1,12 @@
 //! Madgwick IMU filter (accelerometer + gyroscope), ported from the algorithm
 //! used by the original BetterJoy project.
 
+/// Switch IMU samples are spaced 5 ms apart; the 8-bit report counter wraps
+/// after 256 samples (1.28 s).
+pub const MOTION_TIMESTAMP_WRAP_US: u64 = 256 * 5_000;
+/// Larger gaps are treated as stale/abnormal timing rather than integrated.
+pub const MAX_MOTION_DT_US: u64 = 100_000;
+
 #[derive(Debug, Clone)]
 pub struct Madgwick {
     pub sample_period: f32,
@@ -18,14 +24,38 @@ impl Madgwick {
         }
     }
 
-    /// Update with angular velocity in rad/s and acceleration in any calibrated units.
+    /// Reset the orientation to identity while keeping tuning parameters.
+    pub fn reset(&mut self) {
+        self.quaternion = [1.0, 0.0, 0.0, 0.0];
+    }
+
+    /// Update using the configured `sample_period`.
     pub fn update(&mut self, gyro: [f32; 3], accel: [f32; 3]) {
+        let dt = self.sample_period;
+        let _ = self.update_with_dt(gyro, accel, dt);
+    }
+
+    /// Update with angular velocity in rad/s and acceleration in any calibrated
+    /// units, stepping the quaternion by `dt` seconds.
+    ///
+    /// Rejects non-finite inputs and non-positive or excessively large `dt`
+    /// without modifying the orientation; returns whether an update was applied.
+    pub fn update_with_dt(&mut self, gyro: [f32; 3], accel: [f32; 3], dt: f32) -> bool {
+        if !dt.is_finite() || dt <= 0.0 || dt > MAX_MOTION_DT_US as f32 / 1_000_000.0 {
+            return false;
+        }
+        if !gyro.iter().all(|value| value.is_finite())
+            || !accel.iter().all(|value| value.is_finite())
+        {
+            return false;
+        }
+        self.sample_period = dt;
         let (gx, gy, gz) = (gyro[0], gyro[1], gyro[2]);
         let (mut ax, mut ay, mut az) = (accel[0], accel[1], accel[2]);
         let accel_norm = (ax * ax + ay * ay + az * az).sqrt();
         if !accel_norm.is_finite() || accel_norm <= f32::EPSILON {
             self.integrate_gyro(gx, gy, gz);
-            return;
+            return true;
         }
         ax /= accel_norm;
         ay /= accel_norm;
@@ -51,7 +81,7 @@ impl Madgwick {
 
         if !step_norm.is_finite() || step_norm <= f32::EPSILON {
             self.integrate_gyro(gx, gy, gz);
-            return;
+            return true;
         }
         let (s1, s2, s3, s4) = (
             s1 / step_norm,
@@ -71,6 +101,7 @@ impl Madgwick {
             q3 + qdot[2] * self.sample_period,
             q4 + qdot[3] * self.sample_period,
         ]);
+        true
     }
 
     fn integrate_gyro(&mut self, gx: f32, gy: f32, gz: f32) {
@@ -107,6 +138,70 @@ impl Default for Madgwick {
     }
 }
 
+/// Per-device orientation tracker driven by the Switch report timestamp.
+///
+/// Timestamps are the 8-bit report counter in microseconds and wrap every
+/// 1.28 s. Duplicate timestamps and gaps larger than [`MAX_MOTION_DT_US`] are
+/// ignored (the timestamp baseline is still updated so the next regular sample
+/// can be integrated). [`Self::reset`] returns to the identity orientation and
+/// clears timing, which is used when a controller disconnects/reconnects.
+#[derive(Debug, Clone)]
+pub struct MotionFusion {
+    filter: Madgwick,
+    last_timestamp_us: Option<u64>,
+}
+
+impl MotionFusion {
+    pub fn new() -> Self {
+        Self::with_beta(0.05)
+    }
+
+    /// Create a fusion filter with a custom Madgwick `beta` (original `AHRS_beta`).
+    pub fn with_beta(beta: f32) -> Self {
+        Self {
+            filter: Madgwick::new(1.0 / 60.0, beta),
+            last_timestamp_us: None,
+        }
+    }
+
+    pub fn set_beta(&mut self, beta: f32) {
+        self.filter.beta = beta;
+    }
+
+    pub fn reset(&mut self) {
+        self.filter.reset();
+        self.last_timestamp_us = None;
+    }
+
+    pub fn quaternion(&self) -> [f32; 4] {
+        self.filter.quaternion
+    }
+
+    /// Feed one IMU sample stamped with `timestamp_us`. Returns the current
+    /// orientation after the call; the first sample only establishes timing.
+    pub fn update(&mut self, timestamp_us: u64, gyro: [f32; 3], accel: [f32; 3]) -> [f32; 4] {
+        let now = timestamp_us % MOTION_TIMESTAMP_WRAP_US;
+        let Some(previous) = self.last_timestamp_us else {
+            self.last_timestamp_us = Some(now);
+            return self.filter.quaternion;
+        };
+        self.last_timestamp_us = Some(now);
+        let dt_us = (now + MOTION_TIMESTAMP_WRAP_US - previous) % MOTION_TIMESTAMP_WRAP_US;
+        if dt_us == 0 || dt_us > MAX_MOTION_DT_US {
+            return self.filter.quaternion;
+        }
+        self.filter
+            .update_with_dt(gyro, accel, dt_us as f32 / 1_000_000.0);
+        self.filter.quaternion
+    }
+}
+
+impl Default for MotionFusion {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,5 +221,87 @@ mod tests {
         let mut filter = Madgwick::default();
         filter.update([0.0; 3], [0.0; 3]);
         assert!(filter.quaternion.iter().all(|v| v.is_finite()));
+    }
+
+    fn quaternion_norm(q: [f32; 4]) -> f32 {
+        q.iter().map(|v| v * v).sum::<f32>().sqrt()
+    }
+
+    #[test]
+    fn motion_fusion_static_samples_stay_at_identity() {
+        let mut fusion = MotionFusion::new();
+        for index in 0..10u64 {
+            let orientation = fusion.update(index * 5_000, [0.0; 3], [0.0, 0.0, 9.80665]);
+            assert_eq!(orientation, [1.0, 0.0, 0.0, 0.0]);
+        }
+        assert_eq!(fusion.quaternion(), [1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn motion_fusion_continuous_samples_update_orientation_and_normalize() {
+        let mut fusion = MotionFusion::new();
+        let initial = fusion.update(0, [0.0, 0.0, 1.0], [0.0, 0.0, 9.80665]);
+        assert_eq!(initial, [1.0, 0.0, 0.0, 0.0]);
+        let mut previous = initial;
+        for step in 1..=10u64 {
+            let orientation = fusion.update(step * 5_000, [0.0, 0.0, 1.0], [0.0, 0.0, 9.80665]);
+            assert!((quaternion_norm(orientation) - 1.0).abs() < 1e-4);
+            assert_ne!(
+                orientation, previous,
+                "each valid timestamp step must rotate the quaternion"
+            );
+            previous = orientation;
+        }
+        assert!(fusion.quaternion()[3] > 0.01, "gyro z must rotate w/x/y/z");
+    }
+
+    #[test]
+    fn motion_fusion_ignores_duplicate_and_abnormal_dt_and_handles_wrap() {
+        let mut fusion = MotionFusion::new();
+        fusion.update(1_270_000, [0.0, 0.0, 1.0], [0.0; 3]);
+        // Wrap around 1.28 s: delta is 10 ms and must be integrated.
+        let after_wrap = fusion.update(0, [0.0, 0.0, 1.0], [0.0; 3]);
+        assert_ne!(after_wrap, [1.0, 0.0, 0.0, 0.0]);
+
+        // Duplicate timestamp applies nothing.
+        assert_eq!(fusion.update(0, [0.0, 0.0, 5.0], [0.0; 3]), after_wrap);
+        // Abnormal gap (> 100 ms) is rejected.
+        assert_eq!(
+            fusion.update(500_000, [0.0, 0.0, 5.0], [0.0; 3]),
+            after_wrap
+        );
+        // The baseline advanced to 500_000, so the next 5 ms sample integrates.
+        let after_gap = fusion.update(505_000, [0.0, 0.0, 1.0], [0.0; 3]);
+        assert_ne!(after_gap, after_wrap);
+        assert!((quaternion_norm(after_gap) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn motion_fusion_reset_clears_orientation_and_timing() {
+        let mut fusion = MotionFusion::new();
+        fusion.update(0, [0.0, 0.0, 1.0], [0.0; 3]);
+        assert_ne!(
+            fusion.update(5_000, [0.0, 0.0, 1.0], [0.0; 3]),
+            [1.0, 0.0, 0.0, 0.0]
+        );
+        fusion.reset();
+        assert_eq!(fusion.quaternion(), [1.0, 0.0, 0.0, 0.0]);
+        // First sample after reset only re-seeds the timestamp baseline.
+        assert_eq!(
+            fusion.update(10_000, [0.0, 0.0, 1.0], [0.0; 3]),
+            [1.0, 0.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn update_with_dt_rejects_invalid_timesteps_and_inputs() {
+        let mut filter = Madgwick::default();
+        assert!(!filter.update_with_dt([0.0; 3], [0.0; 3], 0.0));
+        assert!(!filter.update_with_dt([0.0; 3], [0.0; 3], -0.01));
+        assert!(!filter.update_with_dt([0.0; 3], [0.0; 3], f32::NAN));
+        assert!(!filter.update_with_dt([0.0; 3], [0.0; 3], 0.5));
+        assert!(!filter.update_with_dt([f32::NAN, 0.0, 0.0], [0.0; 3], 0.005));
+        assert!(!filter.update_with_dt([0.0; 3], [f32::INFINITY, 0.0, 0.0], 0.005));
+        assert_eq!(filter.quaternion, [1.0, 0.0, 0.0, 0.0]);
     }
 }

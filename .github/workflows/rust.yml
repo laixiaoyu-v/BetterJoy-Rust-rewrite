@@ -5,6 +5,7 @@ on:
     branches: [rust-rewrite]
   pull_request:
     branches: [rust-rewrite]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,6 +14,7 @@ jobs:
   check:
     name: Check (Windows x64)
     runs-on: windows-latest
+    timeout-minutes: 30
 
     defaults:
       run:
@@ -25,11 +27,14 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
           targets: x86_64-pc-windows-msvc
 
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 
       - name: Run tests
         run: cargo test --all-targets --target x86_64-pc-windows-msvc
@@ -37,10 +42,167 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target x86_64-pc-windows-msvc
 
+      - name: Stage Windows x64 zip package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packageName = 'betterjoy-rust-windows-x64'
+          $workspace = $env:GITHUB_WORKSPACE
+          $binaryPath = Join-Path $workspace 'rust\target\x86_64-pc-windows-msvc\release\betterjoy.exe'
+          if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) {
+            throw "Release binary not found: $binaryPath"
+          }
+
+          $packageDir = Join-Path $workspace 'rust\target\package'
+          $stagingDir = Join-Path $packageDir $packageName
+          $zipPath = Join-Path $packageDir "$packageName.zip"
+          if (Test-Path -LiteralPath $stagingDir) {
+            Remove-Item -LiteralPath $stagingDir -Recurse -Force
+          }
+          if (Test-Path -LiteralPath $zipPath) {
+            Remove-Item -LiteralPath $zipPath -Force
+          }
+          New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
+
+          Copy-Item -LiteralPath $binaryPath -Destination (Join-Path $stagingDir 'betterjoy.exe')
+          Copy-Item -LiteralPath (Join-Path $workspace 'rust\README.md') -Destination (Join-Path $stagingDir 'README.md')
+          Copy-Item -LiteralPath (Join-Path $workspace 'LICENSE') -Destination (Join-Path $stagingDir 'LICENSE')
+
+          $sampleConfig = @'
+          # BetterJoy Rust 默认配置样例（betterjoy.toml）
+          #
+          # 格式：UTF-8 的 key=value 文本（每行一个键，不是 TOML 分段语法）。
+          # 空行、以 # 开头的注释、行内 # 注释、未知键以及不含 = 的行会被忽略；
+          # 缺失的键使用默认值，重复键以最后一个合法值为准。
+
+          dsu_listen_address=127.0.0.1:26760
+          enable_dsu=true
+          diagnostics_interval_ms=2000
+          enable_xbox_output=true
+          enable_rumble=true
+          low_freq_rumble=40
+          high_freq_rumble=120
+          swap_ab=false
+          swap_xy=false
+          passive_scan=true
+          start_in_tray=false
+          gyro_output_mode=joy_right
+          gyro_mouse_sensitivity_x=1200
+          gyro_mouse_sensitivity_y=800
+          gyro_stick_sensitivity_x=40
+          gyro_stick_sensitivity_y=10
+          gyro_stick_reduction=1.5
+          use_filtered_imu=true
+          ahrs_beta=0.05
+          hide_physical_controller=true
+          home_led_on=true
+          use_incremental_lights=true
+          auto_power_off=false
+          power_off_inactivity=-1
+          home_long_power_off=true
+          # 特殊键映射：0=禁用；key_<虚拟键码>；mse_<WindowsInput鼠标按钮号>；joy_<目标位0..31>
+          capture=0
+          home=0
+          reset_mouse=joy_10
+          active_gyro=0
+          '@
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path $stagingDir 'betterjoy.toml'), $sampleConfig + "`n", $utf8NoBom)
+
+          Compress-Archive -Path (Join-Path $stagingDir '*') -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-ChildItem -LiteralPath $stagingDir | Format-Table Name, Length -AutoSize
+          Get-Item -LiteralPath $zipPath | Format-List FullName, Length
+
+      - name: Build Windows x64 installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install innosetup --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed: $LASTEXITCODE" }
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+            throw "Inno Setup compiler not found: $compiler"
+          }
+          $workspace = $env:GITHUB_WORKSPACE
+          $sourceDir = Join-Path $workspace 'rust\target\package\betterjoy-rust-windows-x64'
+          $outputDir = Join-Path $workspace 'rust\target\package'
+          & $compiler "/DSourceDir=$sourceDir" "/DOutputDir=$outputDir" (Join-Path $workspace 'installer\betterjoy.iss')
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed: $LASTEXITCODE" }
+
+      - name: Smoke test installer lifecycle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $workspace = $env:GITHUB_WORKSPACE
+          $installer = Join-Path $workspace 'rust\target\package\betterjoy-rust-windows-x64-setup.exe'
+          $installDir = Join-Path $env:RUNNER_TEMP 'betterjoy-installer-smoke'
+          $installLog = Join-Path $env:RUNNER_TEMP 'betterjoy-installer-install.log'
+          $upgradeLog = Join-Path $env:RUNNER_TEMP 'betterjoy-installer-upgrade.log'
+          $uninstallLog = Join-Path $env:RUNNER_TEMP 'betterjoy-installer-uninstall.log'
+          if (Test-Path -LiteralPath $installDir) {
+            Remove-Item -LiteralPath $installDir -Recurse -Force
+          }
+
+          $installArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$installDir")
+          $installArgs += "/LOG=$installLog"
+          $install = Start-Process -FilePath $installer -ArgumentList $installArgs -Wait -PassThru
+          if ($install.ExitCode -ne 0) {
+            if (Test-Path -LiteralPath $installLog) { Get-Content -LiteralPath $installLog -Tail 40 }
+            throw "Silent installation failed: $($install.ExitCode)"
+          }
+          $app = Join-Path $installDir 'betterjoy.exe'
+          $config = Join-Path $installDir 'betterjoy.toml'
+          $uninstaller = Join-Path $installDir 'unins000.exe'
+          foreach ($file in @($app, $config, $uninstaller)) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Installed file missing: $file" }
+          }
+
+          $userConfig = "dsu_listen_address=127.0.0.1:26777`ndiagnostics_interval_ms=1500`nenable_xbox_output=false`n"
+          [System.IO.File]::WriteAllText($config, $userConfig, [System.Text.UTF8Encoding]::new($false))
+          $upgradeArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$installDir", "/LOG=$upgradeLog")
+          $upgrade = Start-Process -FilePath $installer -ArgumentList $upgradeArgs -Wait -PassThru
+          if ($upgrade.ExitCode -ne 0) {
+            if (Test-Path -LiteralPath $upgradeLog) { Get-Content -LiteralPath $upgradeLog -Tail 40 }
+            throw "Silent upgrade failed: $($upgrade.ExitCode)"
+          }
+          if ([System.IO.File]::ReadAllText($config) -cne $userConfig) {
+            throw 'Upgrade did not preserve the existing user configuration'
+          }
+
+          $remove = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$uninstallLog") -Wait -PassThru
+          if ($remove.ExitCode -ne 0) {
+            if (Test-Path -LiteralPath $uninstallLog) { Get-Content -LiteralPath $uninstallLog -Tail 40 }
+            throw "Silent uninstall failed: $($remove.ExitCode)"
+          }
+          if (Test-Path -LiteralPath $app) { throw 'Uninstall left betterjoy.exe behind' }
+          if (-not (Test-Path -LiteralPath $config -PathType Leaf)) {
+            throw 'Uninstall removed the user configuration'
+          }
+          if ([System.IO.File]::ReadAllText($config) -cne $userConfig) {
+            throw 'Uninstall changed the user configuration'
+          }
+          Write-Host 'Installer install/upgrade/uninstall smoke test passed; user configuration was preserved.'
+
       - name: Upload Windows x64 binary
         uses: actions/upload-artifact@v4
         with:
           name: betterjoy-rust-windows-x64
           path: rust/target/x86_64-pc-windows-msvc/release/betterjoy.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Windows x64 zip package
+        uses: actions/upload-artifact@v4
+        with:
+          name: betterjoy-rust-windows-x64-zip
+          path: rust/target/package/betterjoy-rust-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Windows x64 installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: betterjoy-rust-windows-x64-installer
+          path: rust/target/package/betterjoy-rust-windows-x64-setup.exe
           if-no-files-found: error
           retention-days: 14

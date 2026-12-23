@@ -5,6 +5,8 @@
 # BetterJoy v7.0
 Allows the Nintendo Switch Pro Controller, Joycons, and Switch SNES controller to be used with [Cemu](http://cemu.info/) using [Cemuhook](https://sshnuke.net/cemuhook/), [Citra](https://citra-emu.org/), [Dolphin](https://dolphin-emu.org/), [Yuzu](https://yuzu-emu.org/), and system-wide with generic XInput support.
 
+> **Rust Windows x64 rewrite:** this branch also contains the ongoing rewrite in [`rust/`](rust/). Its build, installation, configuration, and current limitations are documented in [`rust/README.md`](rust/README.md). The legacy C# instructions below refer to the original BetterJoy release.
+
 It also allows using the gyro to control your mouse and remap the special buttons (SL, SR, Capture) to key bindings of your choice.
 
 If anyone would like to donate (for whatever reason), [you can do so here](https://www.paypal.me/DavidKhachaturov/5). 
@@ -18,7 +20,7 @@ It's been quite a wild ride, with nearly **590k** (!!) official download on GitH
 ![Example](https://user-images.githubusercontent.com/16619943/67919451-bf8e5680-fb76-11e9-995e-7193b87548e1.png)
 
 # Downloads
-Go to the [Releases tab](https://github.com/Davidobot/BetterJoy/releases/)!
+For the original C# release, go to the [Releases tab](https://github.com/Davidobot/BetterJoy/releases/). The Rust Windows x64 rewrite is in [`rust/`](rust/); its current CI artifacts and setup steps are documented in [`rust/README.md`](rust/README.md).
 
 # How to use
 1. Install drivers
@@ -55,6 +57,19 @@ Check out the [wiki](https://github.com/Davidobot/BetterJoy/wiki)! There, you'll
 1. Press the "Remove" button
 
 # Building
+
+## Rust Windows x64 rewrite
+
+The Rust rewrite is in `rust/` and builds as native Windows x64. Install the stable Rust toolchain and a Visual Studio C++ Build Tools workload (MSVC linker), then run:
+
+```powershell
+cd rust
+cargo fmt --all -- --check
+cargo test --all-targets --target x86_64-pc-windows-msvc
+cargo build --release --target x86_64-pc-windows-msvc
+```
+
+The `betterjoy.exe` executable includes its application icon and main-window settings panel. The Rust hardware trial, settings, and current limitations are documented in [`rust/README.md`](rust/README.md); Windows x64 CI also packages a zip and installer.
 
 ## Visual Studio (IDE)
 

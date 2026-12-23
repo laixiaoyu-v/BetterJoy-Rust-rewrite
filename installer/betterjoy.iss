@@ -1,0 +1,49 @@
+#ifndef SourceDir
+  #define SourceDir "..\rust\target\package\betterjoy-rust-windows-x64"
+#endif
+#ifndef OutputDir
+  #define OutputDir "..\rust\target\package"
+#endif
+
+[Setup]
+AppId={{D8D5E351-2044-4BC8-B08E-691203C8549A}
+AppName=BetterJoy Rust x64
+AppVersion=0.1.0
+AppPublisher=BetterJoy Rust Rewrite
+DefaultDirName={autopf}\BetterJoy Rust
+DefaultGroupName=BetterJoy Rust
+UninstallDisplayIcon={app}\betterjoy.exe
+ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed=x64compatible
+PrivilegesRequired=admin
+OutputDir={#OutputDir}
+OutputBaseFilename=betterjoy-rust-windows-x64-setup
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+SetupLogging=yes
+
+[Languages]
+Name: "chinesesimplified"; MessagesFile: "{#SourcePath}\ChineseSimplified.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加快捷方式："; Flags: unchecked
+
+[Files]
+Source: "{#SourceDir}\betterjoy.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\betterjoy.toml"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+
+[Icons]
+Name: "{group}\BetterJoy Rust"; Filename: "{app}\betterjoy.exe"; WorkingDir: "{app}"
+Name: "{group}\BetterJoy"; Filename: "{app}\betterjoy.exe"; WorkingDir: "{app}"
+Name: "{group}\使用说明"; Filename: "{app}\README.md"
+Name: "{autodesktop}\BetterJoy"; Filename: "{app}\betterjoy.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+
+[InstallDelete]
+Type: files; Name: "{app}\betterjoy-settings.exe"
+Type: files; Name: "{group}\BetterJoy 设置.lnk"
+
+[Run]
+

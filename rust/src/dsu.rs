@@ -71,7 +71,7 @@ pub fn pad_data_response(
     payload.extend_from_slice(&[
         pad.slot,
         if pad.state.connected { 2 } else { 0 },
-        pad.kind.dsu_model(),
+        2, // Switch Pro Controller model id
         3,
     ]);
     payload.extend_from_slice(&pad.mac);
@@ -288,7 +288,7 @@ pub fn respond(request: &Packet, server_id: u32, controllers: &[ControllerInfo])
                         payload.extend_from_slice(&[
                             pad.slot,
                             if pad.state.connected { 2 } else { 0 },
-                            pad.kind.dsu_model(),
+                            2, // Switch Pro Controller model id
                             3,
                         ]);
                         payload.extend_from_slice(&pad.mac);
@@ -355,7 +355,6 @@ mod tests {
         assert!(subscription.update(&[1, 2, 1, 2, 3, 4, 5, 6]));
         let pad = ControllerInfo {
             slot: 2,
-            kind: crate::controller::ControllerKind::Pro,
             mac: [1, 2, 3, 4, 5, 6],
             state: Default::default(),
         };
@@ -377,7 +376,6 @@ mod tests {
         };
         let pad = ControllerInfo {
             slot: 1,
-            kind: crate::controller::ControllerKind::Pro,
             mac: [1, 2, 3, 4, 5, 6],
             state: crate::controller::ControllerState {
                 connected: true,
