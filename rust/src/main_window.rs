@@ -67,7 +67,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
 
-const TITLE: &str = "BetterJoy";
+const TITLE: &str = "BetterJoy-Rust-rewrite";
 const CLASS: &str = "BetterJoyMainWindow";
 const TABLE_CLASS: &str = "BetterJoyConfigTable";
 const PROFILE_MENU_CLASS: &str = "BetterJoyProfileMenu";
@@ -3036,7 +3036,7 @@ unsafe fn add_tray_icon(hwnd: HWND) {
         },
         ..Default::default()
     };
-    let tip = wide("BetterJoy");
+    let tip = wide("BetterJoy-Rust-rewrite");
     let length = tip.len().min(data.szTip.len());
     data.szTip[..length].copy_from_slice(&tip[..length]);
     Shell_NotifyIconW(NIM_ADD, &data);
@@ -3047,7 +3047,12 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     if menu.is_null() {
         return;
     }
-    AppendMenuW(menu, MF_STRING, 1, wide("显示 BetterJoy").as_ptr());
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        1,
+        wide("显示 BetterJoy-Rust-rewrite").as_ptr(),
+    );
     AppendMenuW(menu, MF_STRING, 2, wide("退出").as_ptr());
     let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
     GetCursorPos(&mut point);

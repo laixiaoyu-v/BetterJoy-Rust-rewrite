@@ -1,6 +1,8 @@
-# BetterJoy Rust 重写（v0.1.0）
+# BetterJoy-Rust-rewrite（v0.1.0）
 
-这是 BetterJoy v7.1 中文个人修改版的 Rust 重写，目标平台为 Windows x64。程序使用原生 Win32 界面（不依赖外部 GUI 框架），整合手柄 HID 接入、虚拟 Xbox 360 手柄、DSU 体感服务、体感映射、配置文件与安装包。
+这是 BetterJoy v7.1 中文个人修改版的 Rust 重写（项目名 `BetterJoy-Rust-rewrite`），目标平台为 Windows x64。程序使用原生 Win32 界面（不依赖外部 GUI 框架），整合手柄 HID 接入、虚拟 Xbox 360 手柄、DSU 体感服务、体感映射、配置文件与安装包。
+
+项目主页与下载页面：<https://github.com/laixiaoyu-v/BetterJoy-Rust-rewrite>（主界面与配置面板截图见仓库根 [`README.md`](../README.md#运行界面)）。
 
 ## 已实现功能
 

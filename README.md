@@ -1,12 +1,24 @@
-# BetterJoy Rust 重置版
+# BetterJoy-Rust-rewrite
 
 > 基于 BetterJoy v7.1 中文个人修改版的个人 Rust 重写项目，目标平台为 Windows x64。
 
-BetterJoy Rust 重置版使用原生 Win32 界面（不依赖 .NET 或外部 GUI 框架），把手柄 HID 接入、Xbox 360 虚拟手柄、DSU 体感服务、体感映射、配置方案和安装包整合到单文件 `betterjoy.exe` 中。
+BetterJoy-Rust-rewrite 使用原生 Win32 界面（不依赖 .NET 或外部 GUI 框架），把手柄 HID 接入、Xbox 360 虚拟手柄、DSU 体感服务、体感映射、配置方案和安装包整合到单文件 `betterjoy.exe` 中。
 
-[下载最新版本](https://github.com/laixiaoyu-v/BetterJoy-v7.1-zh-personal/releases/latest) · [详细文档](rust/README.md)
+[下载最新版本](https://github.com/laixiaoyu-v/BetterJoy-Rust-rewrite/releases/latest) · [详细文档](rust/README.md)
 
 > 这是个人维护的非官方重写版，并非 Davidobot 官方 BetterJoy 发布版本。
+
+## 运行界面
+
+以下截图来自实际运行的 release 构建（Windows 11，DWM Acrylic 背景与圆角阴影）：
+
+| 收起状态（主界面） | 展开配置面板 |
+| --- | --- |
+| ![主界面](docs/images/main-window.png) | ![配置面板](docs/images/config-panel.png) |
+
+展开配置面板并滚动到体感输出与特殊按键映射区域：
+
+![体感输出与特殊按键映射](docs/images/config-gyro-mapping.png)
 
 ## 功能亮点
 
@@ -21,7 +33,7 @@ BetterJoy Rust 重置版使用原生 Win32 界面（不依赖 .NET 或外部 GUI
 
 ## 下载与安装
 
-前往 [Releases](https://github.com/laixiaoyu-v/BetterJoy-v7.1-zh-personal/releases) 页面下载最新版本：
+前往 [Releases](https://github.com/laixiaoyu-v/BetterJoy-Rust-rewrite/releases) 页面下载最新版本：
 
 | 文件 | 说明 |
 | --- | --- |
@@ -102,6 +114,7 @@ rust/            Rust 实现：HID、XInput 输出、DSU、体感、配置、Win
   build.rs       嵌入图标与位图资源
   README.md      详细功能、配置与限制说明
 installer/       Inno Setup 安装脚本与简体中文语言文件
+docs/images/     README 使用的实际运行截图
 .github/         GitHub Actions 工作流
 ```
 

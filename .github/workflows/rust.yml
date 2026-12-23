@@ -70,7 +70,7 @@ jobs:
           Copy-Item -LiteralPath (Join-Path $workspace 'LICENSE') -Destination (Join-Path $stagingDir 'LICENSE')
 
           $sampleConfig = @'
-          # BetterJoy Rust 默认配置样例（betterjoy.toml）
+          # BetterJoy-Rust-rewrite 默认配置样例（betterjoy.toml）
           #
           # 格式：UTF-8 的 key=value 文本（每行一个键，不是 TOML 分段语法）。
           # 空行、以 # 开头的注释、行内 # 注释、未知键以及不含 = 的行会被忽略；
@@ -223,7 +223,7 @@ jobs:
           $installer = Join-Path $workspace 'rust\target\package\betterjoy-rust-windows-x64-setup.exe'
           $notesPath = Join-Path $env:RUNNER_TEMP 'betterjoy-release-notes.md'
           $notes = @'
-          # BetterJoy Rust 重写
+          # BetterJoy-Rust-rewrite
 
           Windows x64 版本，使用原生 Win32 界面（不依赖外部 GUI 框架）。
 
@@ -258,9 +258,9 @@ jobs:
           if ($hasRelease) {
             gh release upload $tag $exe $zip $installer --clobber --repo $repo
             if ($LASTEXITCODE -ne 0) { throw "GitHub Release asset upload failed: $LASTEXITCODE" }
-            gh release edit $tag --title "BetterJoy Rust $tag" --notes-file $notesPath --repo $repo
+            gh release edit $tag --title "BetterJoy-Rust-rewrite $tag" --notes-file $notesPath --repo $repo
             if ($LASTEXITCODE -ne 0) { throw "GitHub Release update failed: $LASTEXITCODE" }
           } else {
-            gh release create $tag $exe $zip $installer --title "BetterJoy Rust $tag" --notes-file $notesPath --repo $repo
+            gh release create $tag $exe $zip $installer --title "BetterJoy-Rust-rewrite $tag" --notes-file $notesPath --repo $repo
             if ($LASTEXITCODE -ne 0) { throw "GitHub Release creation failed: $LASTEXITCODE" }
           }

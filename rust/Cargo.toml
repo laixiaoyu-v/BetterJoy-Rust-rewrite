@@ -1,5 +1,5 @@
 [package]
-name = "betterjoy-rs"
+name = "betterjoy-rust-rewrite"
 version = "0.1.0"
 edition = "2021"
 description = "Rust rewrite of BetterJoy v7.1 Chinese personal edition"
