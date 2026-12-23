@@ -65,12 +65,13 @@ cargo build --release --target x86_64-pc-windows-msvc
 
 ## CI 与安装包
 
-`.github/workflows/rust.yml` 在推送到 `rust-rewrite` 分支、针对该分支的 Pull Request 或手动触发（workflow_dispatch）时运行，包含：
+`.github/workflows/rust.yml` 在推送到 `rust-rewrite` 分支、推送 `v*` 标签、针对该分支的 Pull Request 或手动触发（workflow_dispatch）时运行，包含：
 
 - `cargo fmt --all -- --check`、Clippy（`-D warnings`）、全部测试、release 构建；
 - 打包 Windows x64 ZIP（`betterjoy.exe`、示例 `betterjoy.toml`、`README.md`、`LICENSE`）；
 - 使用 Inno Setup 编译安装程序，并静默执行安装、升级、卸载冒烟测试（验证用户配置在升级/卸载后保留）；
-- 上传 `betterjoy-rust-windows-x64`（单文件 EXE）、`betterjoy-rust-windows-x64-zip`、`betterjoy-rust-windows-x64-installer` 三个 artifact（保留 14 天）。
+- 上传 `betterjoy-rust-windows-x64`（单文件 EXE）、`betterjoy-rust-windows-x64-zip`、`betterjoy-rust-windows-x64-installer` 三个 artifact（保留 14 天）；
+- 推送 `v*` 标签时，将 `betterjoy.exe`、ZIP 包和安装程序发布到 GitHub Releases（例如 `v0.1.0`）。
 
 ## 当前限制
 
