@@ -139,7 +139,6 @@ docs/images/     README 使用的实际运行截图
 ## 当前限制
 
 - 手柄 HID 接入目前仅支持 Pro Controller；由于缺少 Joy-Con 实机，Joy-Con 左右合并功能已裁剪；SNES/N64 手柄虚拟输出暂不实现（个人暂无使用需求）；DualShock 4 虚拟输出尚未移植，后续补充。
-- 体感与震动功能已在真实手柄和实际游戏中验收成功。
 - 虚拟 Xbox 手柄依赖 ViGEmBus；HidGuardian 自动屏蔽依赖 HidCerberus 服务。
 - Acrylic 效果仅在支持的系统与开启透明效果时生效，否则回退为纯浅色背景。
 

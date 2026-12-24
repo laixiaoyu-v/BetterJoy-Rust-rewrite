@@ -78,6 +78,5 @@ cargo build --release --target x86_64-pc-windows-msvc
 ## 当前限制
 
 - 手柄 HID 接入目前仅支持 Pro Controller；由于缺少 Joy-Con 实机，Joy-Con 左右合并功能已裁剪；SNES/N64 手柄虚拟输出暂不实现（个人暂无使用需求）；DualShock 4 虚拟输出尚未移植，后续补充。
-- 体感与震动功能已在真实手柄和实际游戏中验收成功。
 - 虚拟 Xbox 手柄需要安装 ViGEmBus；HidGuardian 自动屏蔽需要运行 HidCerberus 服务；缺少对应组件时程序仍可启动并给出错误提示。
 - 原项目采用 MIT 许可；请同时遵守仓库 `LICENSE` 和第三方依赖许可。
