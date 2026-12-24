@@ -1,12 +1,22 @@
-# BetterJoy-Rust-rewrite
+# BetterJoyR
 
-> 基于 BetterJoy v7.1 中文个人修改版的个人 Rust 重写项目，目标平台为 Windows x64。
+> 基于 BetterJoy v7.1 中文个人修改版的个人 Rust 重写项目（仓库名仍为 `BetterJoy-Rust-rewrite`），当前版本 **v0.2.0**，目标平台为 Windows x64。
 
-BetterJoy-Rust-rewrite 使用原生 Win32 界面（不依赖 .NET 或外部 GUI 框架），把手柄 HID 接入、Xbox 360 虚拟手柄、DSU 体感服务、体感映射、配置方案和安装包整合到单文件 `betterjoy.exe` 中。
+BetterJoyR 使用原生 Win32 界面（不依赖 .NET 或外部 GUI 框架），把手柄 HID 接入、Xbox 360 虚拟手柄、DSU 体感服务、体感映射、配置方案和安装包整合到单文件 `betterjoy.exe` 中。
 
 [下载最新版本](https://github.com/laixiaoyu-v/BetterJoy-Rust-rewrite/releases/latest) · [详细文档](rust/README.md)
 
 > 这是个人维护的非官方重写版，并非 Davidobot 官方 BetterJoy 发布版本。
+
+## 更新日志
+
+### v0.2.0（本次小改版）
+
+- **软件更名**：软件名改为 **BetterJoyR**，版本号升级至 `v0.2.0`；窗口标题、托盘提示与菜单、帮助信息、配置文件头注释、安装程序与快捷方式同步更新。
+- **实体手柄屏蔽改用 HidHide**：不再使用 HidGuardian/HidCerberus，安装包内置 HidHide 1.5.230 驱动（可选组件，默认勾选，仅安装时一次管理员授权）；默认关闭，开启后需重新插拔手柄生效。
+- **HidHide 完全集成进 Rust 应用**：直接通过 `\\.\HidHide` 控制设备的官方 IOCTL 读写应用白名单、隐藏设备列表与全局开关，不再依赖 `HidHideCLI.exe` 或图形配置客户端；运行时无 UAC、无外部进程，退出或关闭屏蔽时自动清理本次添加项。安装程序会自动移除 HidHide 的「Configuration Client」桌面快捷方式。
+- **修复被动扫描自动连接**：识别蓝牙 Pro 手柄 HID 路径格式 `VID&0002057E_PID&2009`，处理 `DBT_DEVNODES_CHANGED` 设备通知，将节流期间的刷新请求改为合并补扫，并在开启「被动扫描」时立即扫描；先打开软件、再开启蓝牙手柄即可自动连接。
+- **README 更新**：新增实际运行截图，展示彩色 / 深色 / 浅色壁纸下 DWM Acrylic 毛玻璃效果的不同变化，以及展开配置面板与体感输出/按键映射界面；新增 HidHide 使用说明并更新当前限制说明。
 
 ## 运行界面
 

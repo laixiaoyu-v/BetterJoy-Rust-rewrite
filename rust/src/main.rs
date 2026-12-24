@@ -116,14 +116,14 @@ fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     let first = args.next();
     if matches!(first.as_deref(), Some("--help" | "-h")) {
-        let help = "BetterJoy-Rust-rewrite\n用法：betterjoy [IP:端口] [--config 文件]\n      betterjoy --config 文件\n      betterjoy --write-default-config 文件\n默认读取程序目录的 betterjoy.toml；命令行地址优先于配置。";
+        let help = "BetterJoyR\n用法：betterjoy [IP:端口] [--config 文件]\n      betterjoy --config 文件\n      betterjoy --write-default-config 文件\n默认读取程序目录的 betterjoy.toml；命令行地址优先于配置。";
         #[cfg(windows)]
         unsafe {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 MessageBoxW, MB_ICONINFORMATION, MB_OK,
             };
             let text: Vec<u16> = help.encode_utf16().chain(std::iter::once(0)).collect();
-            let title: Vec<u16> = "BetterJoy-Rust-rewrite"
+            let title: Vec<u16> = "BetterJoyR"
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
@@ -193,10 +193,8 @@ fn main() -> std::io::Result<()> {
         move |updates, commands| {
             let log = updates.clone();
             if let Err(error) = run_runtime(config, config_path, Some(updates), Some(commands)) {
-                eprintln!("BetterJoy-Rust-rewrite 运行失败：{error}");
-                let _ = log.send(UiUpdate::Log(format!(
-                    "BetterJoy-Rust-rewrite 启动失败：{error}"
-                )));
+                eprintln!("BetterJoyR 运行失败：{error}");
+                let _ = log.send(UiUpdate::Log(format!("BetterJoyR 启动失败：{error}")));
             }
         },
     );
@@ -222,13 +220,13 @@ fn run_runtime(
         let socket = UdpSocket::bind(address)?;
         // 非阻塞：输入主循环不能被 DSU 的 recv 超时拖慢（原实现 5ms 超时会增加手柄延迟）。
         socket.set_nonblocking(true)?;
-        println!("BetterJoy-Rust-rewrite 核心已启动，DSU 监听 {address}");
+        println!("BetterJoyR 核心已启动，DSU 监听 {address}");
         if let Some(updates) = &ui_updates {
             let _ = updates.send(UiUpdate::Log(format!("DSU 服务器已监听 {address}。")));
         }
         Some(socket)
     } else {
-        println!("BetterJoy-Rust-rewrite 核心已启动，DSU 服务已禁用");
+        println!("BetterJoyR 核心已启动，DSU 服务已禁用");
         if let Some(updates) = &ui_updates {
             let _ = updates.send(UiUpdate::Log("DSU 服务已禁用。".to_owned()));
         }

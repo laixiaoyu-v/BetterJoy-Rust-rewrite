@@ -895,7 +895,7 @@ impl Config {
     pub fn serialize_documented(&self) -> String {
         format!(
             "\
-# BetterJoy-Rust-rewrite 配置文件（UTF-8，每行 key=value）
+# BetterJoyR 配置文件（UTF-8，每行 key=value）
 # 空行、以 # 开头的注释、行内 # 注释、未知键以及不含 = 的行会被忽略。
 # 缺失的键使用默认值；重复键以最后一个合法值为准。
 
