@@ -12,7 +12,7 @@
 - **体感输出**：关闭 / 鼠标 / 左摇杆 / 右摇杆四种模式，体感鼠标灵敏度、摇杆灵敏度与缩减系数、Madgwick AHRS、体感鼠标重新居中与激活触发映射。
 - **体感自动校准**：只连接一只 Pro 手柄后点击“自动校准”，将手柄平放；4 秒倒计时后采样 3 秒，按手柄 MAC 保存到配置文件旁的 `imu-calibration.csv` 并立即生效。
 - **特殊按键映射**：Capture / Home 可映射为键盘按键、鼠标按钮（`mse_*`）或手柄按钮位（`joy_*`），界面支持按键捕获与下拉选择。
-- **HidHide**：默认关闭（与原版 `UseHIDG` 一致），开启后通过 HidHideCLI 将实体手柄设备实例加入隐藏列表、把自身加入应用白名单，仅保留虚拟 Xbox 手柄；Inno Setup 安装包内置 HidHide 驱动（可选组件，仅安装时授权一次），运行时无需 UAC 提权。
+- **HidHide**：默认关闭（与原版 `UseHIDG` 一致），开启后通过 HidHide 官方 `\\.\HidHide` IOCTL 接口直接把实体手柄设备实例加入隐藏列表、把自身加入应用白名单，仅保留虚拟 Xbox 手柄；Inno Setup 安装包内置 HidHide 驱动（可选组件，仅安装时授权一次），运行时无需 UAC 提权，不依赖 HidHideCLI 或图形客户端。
 - **电源与灯光**：HOME LED、递增玩家指示灯、无操作自动关机、长按 HOME/Capture 关机。
 - **配置文件与方案**：`betterjoy.toml`（UTF-8 `key=value`）保存全部设置，支持多个配置方案（新增、重命名、删除、切换、应用），方案保存在配置文件旁的 `betterjoy-profiles/` 目录。
 - **主界面**：四个手柄槽位、日志框、被动扫描/托盘启动开关、可滚动配置表格（开关、输入框、体感模式选项卡、映射下拉框）、自动校准与最小化到托盘按钮、系统托盘图标。
@@ -55,9 +55,9 @@ betterjoy.exe --help
 
 从本次版本起，实体手柄屏蔽改用 [nefarius/HidHide](https://github.com/nefarius/HidHide)，不再使用 HidGuardian/HidCerberus：
 
-- Inno Setup 安装包内置 HidHide 1.5.230 驱动（可选组件，默认勾选，MIT 许可见 `installer/vendor/HidHide-LICENSE.txt`），只在安装时弹一次管理员授权；运行时 `HidHideCLI.exe` 无需提权，不会弹 PowerShell UAC。
+- Inno Setup 安装包内置 HidHide 1.5.230 驱动（可选组件，默认勾选，MIT 许可见 `installer/vendor/HidHide-LICENSE.txt`），只在安装时弹一次管理员授权；运行时直接通过 `\\.\HidHide` 控制设备调用 IOCTL，无需提权，不会弹 PowerShell UAC，也不启动外部 CLI 进程。
 - 配置面板打开「屏蔽原手柄」或设置 `hide_physical_controller=true` 后，程序把自身加入 HidHide 应用白名单，并在手柄连接时把设备实例路径加入隐藏列表；需重新插拔手柄生效。
-- 退出或关闭屏蔽时自动移除本次添加的设备隐藏项与自身白名单；卸载本程序不会卸载 HidHide 驱动。HidHide 的 Configuration Client 图形界面与 CLI 互斥，使用时请关闭。
+- 退出或关闭屏蔽时自动移除本次添加的设备隐藏项与自身白名单；卸载本程序不会卸载 HidHide 驱动。安装包会自动删除 HidHide 的「Configuration Client」桌面快捷方式，界面完全由本程序管理。
 
 ## 构建
 

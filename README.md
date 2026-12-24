@@ -62,7 +62,7 @@ BetterJoy-Rust-rewrite 使用原生 Win32 界面（不依赖 .NET 或外部 GUI 
 - Inno Setup 安装包内置 HidHide 1.5.230 驱动（安装程序中默认勾选的「安装 HidHide 驱动」组件，MIT 许可见 `installer/vendor/HidHide-LICENSE.txt`）。**仅在首次安装时弹一次管理员授权**，之后启动程序、开启/关闭屏蔽、插拔手柄都不会再弹 UAC；静默安装（`/VERYSILENT`）时会跳过该驱动组件。
 - 开启方式：在配置面板打开「屏蔽原手柄」，或在 `betterjoy.toml` 中设置 `hide_physical_controller=true` 并点击「应用配置」，然后**重新插拔手柄**让 HidHide 过滤驱动生效；游戏将只看到虚拟 Xbox 360 手柄。
 - 程序退出或关闭屏蔽时会自动移除本次添加的设备隐藏项与自身白名单；卸载本程序不会卸载 HidHide 驱动（共享驱动，其他软件可能仍在使用）。
-- HidHide 自带的「Configuration Client」图形界面与本程序使用的 HidHideCLI 互斥，使用时请先关闭该窗口。
+- 屏蔽逻辑已完全集成在 Rust 应用内：通过 HidHide 官方 `\\.\HidHide` 控制设备的 IOCTL 接口直接读写白名单与隐藏列表，无需调用 `HidHideCLI.exe`，也不依赖图形客户端；安装程序会自动移除 HidHide 的「Configuration Client」桌面快捷方式。
 
 ## 快速开始
 

@@ -49,6 +49,7 @@ Type: files; Name: "{group}\BetterJoy 设置.lnk"
 Type: files; Name: "{group}\BetterJoy Rust.lnk"
 Type: files; Name: "{group}\BetterJoy Rust x64.lnk"
 Type: files; Name: "{group}\BetterJoy.lnk"
+Type: files; Name: "{autodesktop}\HidHide Configuration Client.lnk"
 
 [Run]
 Filename: "{app}\vendor\HidHide_1.5.230_x64.exe"; Parameters: "/exenoui /qn /norestart"; StatusMsg: "正在安装 HidHide 驱动..."; Tasks: hidhide; Check: not WizardSilent; Flags: waituntilterminated
