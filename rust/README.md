@@ -1,6 +1,6 @@
 # BetterJoyR（v0.2.0）
 
-这是 BetterJoy v7.1 中文个人修改版的 Rust 重写（软件名 `BetterJoyR`，仓库名 `BetterJoy-Rust-rewrite`），目标平台为 Windows x64。程序使用原生 Win32 界面（不依赖外部 GUI 框架），整合手柄 HID 接入、虚拟 Xbox 360 手柄、DSU 体感服务、体感映射、配置文件与安装包。
+这是 BetterJoy v7.1 中文个人修改版的 Rust 重写（软件名 `BetterJoyR`），目标平台为 Windows x64。程序使用原生 Win32 界面（不依赖外部 GUI 框架），整合手柄 HID 接入、虚拟 Xbox 360 手柄、DSU 体感服务、体感映射、配置文件与安装包。
 
 > v0.2.0 更新摘要：软件更名为 BetterJoyR；实体手柄屏蔽改用 HidHide 并直接集成进 Rust 应用（安装包内置驱动，运行时无 UAC）；修复蓝牙 Pro 手柄在被动扫描下无法自动连接的问题。完整更新日志见仓库根 [`README.md`](../README.md#更新日志)。
 
