@@ -51,20 +51,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenuEx,
     TranslateMessage, UnregisterDeviceNotification, UpdateLayeredWindow, BS_AUTOCHECKBOX, BS_FLAT,
     BS_GROUPBOX, BS_OWNERDRAW, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, DBT_DEVICEARRIVAL,
-    DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE,
-    DEV_BROADCAST_DEVICEINTERFACE_W, DI_NORMAL, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_READONLY, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDI_APPLICATION,
-    IMAGE_BITMAP, IMAGE_ICON, LR_DEFAULTSIZE, MF_STRING, MSG, PM_REMOVE, PRF_CLIENT,
-    PRF_ERASEBKGND, SC_MAXIMIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE, SW_SHOW, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, ULW_ALPHA, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLORBTN, WM_DESTROY, WM_DEVICECHANGE, WM_DRAWITEM, WM_ERASEBKGND,
-    WM_GETFONT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-    WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT, WM_PARENTNOTIFY, WM_PRINTCLIENT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
+    DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED, DBT_DEVTYP_DEVICEINTERFACE,
+    DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W, DI_NORMAL, ES_AUTOHSCROLL,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GA_ROOT, GWLP_USERDATA, GWLP_WNDPROC, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IDC_ARROW, IDI_APPLICATION, IMAGE_BITMAP, IMAGE_ICON, LR_DEFAULTSIZE, MF_STRING,
+    MSG, PM_REMOVE, PRF_CLIENT, PRF_ERASEBKGND, SC_MAXIMIZE, SWP_NOZORDER, SW_HIDE, SW_MINIMIZE,
+    SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_ACTIVATE, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_DESTROY, WM_DEVICECHANGE,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT, WM_PARENTNOTIFY,
+    WM_PRINTCLIENT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
+    WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_TABSTOP,
+    WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
 
 const TITLE: &str = "BetterJoy-Rust-rewrite";
@@ -2920,6 +2921,9 @@ unsafe extern "system" fn window_proc(
                             "被动扫描已关闭。\r\n"
                         },
                     );
+                    if checked {
+                        let _ = state.commands.send(UiCommand::Refresh);
+                    }
                 } else if id == ID_START_TRAY {
                     let checked = !toggle_is_checked(state.start_tray);
                     set_toggle_checked(state.start_tray, checked);
@@ -2954,6 +2958,17 @@ unsafe extern "system" fn window_proc(
             // periodically while no controller is connected.
             if let Some(state) = state_mut(hwnd) {
                 if state.passive_scan_enabled && nintendo_device_notification(lparam) {
+                    let _ = state.commands.send(UiCommand::Refresh);
+                }
+            }
+            0
+        }
+        WM_DEVICECHANGE if wparam == DBT_DEVNODES_CHANGED as usize => {
+            // Bluetooth Pro Controller connections often only broadcast a
+            // generic device-node change; refresh unconditionally (throttled
+            // by the controller loop) so wireless controllers still connect.
+            if let Some(state) = state_mut(hwnd) {
+                if state.passive_scan_enabled {
                     let _ = state.commands.send(UiCommand::Refresh);
                 }
             }
@@ -3952,7 +3967,11 @@ unsafe fn apply_selected_profile(hwnd: HWND, state: &mut AppState) {
 
 fn is_nintendo_hid_path(path: &str) -> bool {
     let path = path.to_ascii_uppercase();
-    path.contains("VID_057E") && path.contains("PID_2009")
+    // USB HID paths use VID_057E&PID_2009; Bluetooth HID interface paths use
+    // the Bluetooth SIG form VID&0002057E_PID&2009.
+    let nintendo_vendor = path.contains("VID_057E") || path.contains("VID&0002057E");
+    let pro_controller = path.contains("PID_2009") || path.contains("PID&2009");
+    nintendo_vendor && pro_controller
 }
 
 /// Checks a `WM_DEVICECHANGE` device-interface broadcast for a supported
@@ -6058,6 +6077,9 @@ mod tests {
         ));
         assert!(is_nintendo_hid_path(
             r"\\?\hid#vid_057e&pid_2009&col01#7&1234&0&0000"
+        ));
+        assert!(is_nintendo_hid_path(
+            r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002057e_pid&2009#9&2164ad20&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
         ));
         assert!(!is_nintendo_hid_path(
             r"\\?\HID#VID_046D&PID_C52B#7&1234&0&0000"

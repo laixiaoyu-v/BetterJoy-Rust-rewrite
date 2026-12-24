@@ -101,6 +101,17 @@ use betterjoy::xoutput::XboxOutput;
 #[cfg(windows)]
 use std::sync::mpsc::{Receiver, Sender};
 
+#[cfg(windows)]
+fn refresh_controllers(manager: &mut ControllerManager, ui_updates: &Option<Sender<UiUpdate>>) {
+    if let Ok(messages) = manager.refresh() {
+        for message in messages {
+            if let Some(updates) = ui_updates {
+                let _ = updates.send(UiUpdate::Log(message));
+            }
+        }
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     let first = args.next();
@@ -249,6 +260,8 @@ fn run_runtime(
 
     let mut buffer = [0u8; 1024];
     let mut last_scan = Instant::now();
+    #[cfg(windows)]
+    let mut pending_refresh = false;
     let mut subscriptions: HashMap<std::net::SocketAddr, Subscription> = HashMap::new();
     let mut xbox_output = XboxOutput::default();
     xbox_output.set_button_swaps(config.swap_ab, config.swap_xy);
@@ -292,14 +305,12 @@ fn run_runtime(
                     }
                     UiCommand::Refresh => {
                         if last_scan.elapsed() >= Duration::from_millis(300) {
-                            if let Ok(messages) = manager.refresh() {
-                                for message in messages {
-                                    if let Some(updates) = &ui_updates {
-                                        let _ = updates.send(UiUpdate::Log(message));
-                                    }
-                                }
-                            }
+                            pending_refresh = false;
+                            refresh_controllers(&mut manager, &ui_updates);
                             last_scan = Instant::now();
+                        } else {
+                            // Coalesce bursty device notifications instead of dropping them.
+                            pending_refresh = true;
                         }
                     }
                     UiCommand::CalibrateMotion => {
@@ -411,6 +422,12 @@ fn run_runtime(
                     }
                 }
             }
+        }
+        #[cfg(windows)]
+        if pending_refresh && last_scan.elapsed() >= Duration::from_millis(300) {
+            pending_refresh = false;
+            refresh_controllers(&mut manager, &ui_updates);
+            last_scan = Instant::now();
         }
         #[cfg(windows)]
         for slot in locate_stop
