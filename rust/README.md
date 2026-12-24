@@ -51,6 +51,14 @@ betterjoy.exe --help
 | `capture`、`home`、`reset_mouse`、`active_gyro` | 特殊按键/体感触发映射：`0` 禁用、`key_<VK>`、`mse_<0..5>`、`joy_<0..31>` |
 | `enable_diagnostics`、`show_log`、`diagnostics_interval_ms` | 周期诊断日志、主界面日志框与诊断间隔 |
 
+## 实体手柄屏蔽（HidHide）
+
+从本次版本起，实体手柄屏蔽改用 [nefarius/HidHide](https://github.com/nefarius/HidHide)，不再使用 HidGuardian/HidCerberus：
+
+- Inno Setup 安装包内置 HidHide 1.5.230 驱动（可选组件，默认勾选，MIT 许可见 `installer/vendor/HidHide-LICENSE.txt`），只在安装时弹一次管理员授权；运行时 `HidHideCLI.exe` 无需提权，不会弹 PowerShell UAC。
+- 配置面板打开「屏蔽原手柄」或设置 `hide_physical_controller=true` 后，程序把自身加入 HidHide 应用白名单，并在手柄连接时把设备实例路径加入隐藏列表；需重新插拔手柄生效。
+- 退出或关闭屏蔽时自动移除本次添加的设备隐藏项与自身白名单；卸载本程序不会卸载 HidHide 驱动。HidHide 的 Configuration Client 图形界面与 CLI 互斥，使用时请关闭。
+
 ## 构建
 
 需要 Windows x64、稳定版 Rust 工具链（`x86_64-pc-windows-msvc`）、Visual Studio C++ 生成工具（MSVC 链接器）以及 Windows SDK（`build.rs` 需要 `rc.exe` 嵌入图标）。
