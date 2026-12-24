@@ -334,8 +334,9 @@ impl ControllerManager {
         }
         // Do not report hiding as active just because the user-mode API
         // accepted the PID: the filter driver must actually be loaded too.
+        // 与原版一致：不主动弹 UAC 提权，仅在已有管理员权限时尝试直接启动驱动。
         if !crate::hidguardian::driver_running() {
-            let _ = crate::hidguardian::start_driver_elevated();
+            let _ = crate::hidguardian::try_start_driver_direct();
         }
         match crate::hidguardian::hiding_ready() {
             Ok(()) => {
@@ -346,7 +347,7 @@ impl ControllerManager {
             Err(error) => {
                 self.hid_guardian_active = false;
                 format!(
-                    "无法启用 HidGuardian 自动屏蔽原手柄：{error}。请确认 HidCerberus 服务已安装并运行；游戏可能同时识别实体手柄。"
+                    "无法启用 HidGuardian 自动屏蔽原手柄：{error}。请以管理员身份安装并启动 HidGuardian 驱动与 HidCerberus 服务，或以管理员身份运行本程序；游戏可能同时识别实体手柄。"
                 )
             }
         }

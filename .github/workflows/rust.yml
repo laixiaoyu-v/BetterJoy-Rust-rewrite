@@ -95,7 +95,7 @@ jobs:
           gyro_stick_reduction=1.5
           use_filtered_imu=true
           ahrs_beta=0.05
-          hide_physical_controller=true
+          hide_physical_controller=false
           home_led_on=true
           use_incremental_lights=true
           auto_power_off=false
@@ -244,7 +244,7 @@ jobs:
 
           ## 使用说明
 
-          虚拟 Xbox 手柄需要安装 ViGEmBus；HidGuardian 自动屏蔽需要运行 HidCerberus 服务。详细说明、配置项和当前限制见包内 `README.md`。
+          虚拟 Xbox 手柄需要安装 ViGEmBus；HidGuardian 自动屏蔽默认关闭，需预先以管理员安装 HidGuardian 驱动并运行 HidCerberus 服务。详细说明、配置项和当前限制见包内 `README.md`。
           '@
           [System.IO.File]::WriteAllText($notesPath, $notes, [System.Text.UTF8Encoding]::new($false))
 

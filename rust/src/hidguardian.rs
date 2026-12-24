@@ -7,9 +7,8 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const API_ADDR: ([u8; 4], u16) = ([127, 0, 0, 1], 26762);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
@@ -46,7 +45,10 @@ pub fn driver_running() -> bool {
     String::from_utf8_lossy(&output.stdout).contains("RUNNING")
 }
 
-/// 尝试直接启动 HidGuardian（当前进程已管理员时有效）。
+/// 尝试直接启动 HidGuardian（仅当当前进程已具备管理员权限时才会成功）。
+///
+/// 与原版 BetterJoy 一致，本程序不主动请求 UAC 提权；驱动/服务未就绪时只记录提示，
+/// 由用户以管理员身份预先安装并启动 HidGuardian 与 HidCerberus。
 pub fn try_start_driver_direct() -> bool {
     let _ = hidden_command("sc.exe")
         .args(["config", "HidGuardian", "start=", "auto"])
@@ -63,58 +65,6 @@ pub fn try_start_driver_direct() -> bool {
     driver_running()
 }
 
-fn elevated_helper_path() -> PathBuf {
-    std::env::temp_dir().join(format!("betterjoy-hidguardian-{}.ps1", std::process::id()))
-}
-
-fn write_elevated_helper() -> Option<PathBuf> {
-    let path = elevated_helper_path();
-    let script = r#"$ErrorActionPreference = 'SilentlyContinue'
-    sc.exe config HidGuardian start= auto | Out-Null
-    sc.exe start HidGuardian | Out-Null
-"#;
-    std::fs::write(&path, script.as_bytes()).ok()?;
-    Some(path)
-}
-
-/// 通过 UAC 请求管理员权限启动 HidGuardian 驱动并重新枚举 Pro 手柄设备。
-///
-/// 返回 true 表示驱动已启动。用户取消 UAC 或系统禁用服务时返回 false。
-pub fn start_driver_elevated() -> bool {
-    if driver_running() {
-        return true;
-    }
-    if try_start_driver_direct() {
-        return true;
-    }
-    let Some(path) = write_elevated_helper() else {
-        return false;
-    };
-    let escaped = path.to_string_lossy().replace('\'', "''");
-    let command = format!(
-        "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{escaped}' -Verb RunAs -Wait -WindowStyle Hidden"
-    );
-    let _ = hidden_command("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &command,
-        ])
-        .status();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if driver_running() {
-            let _ = std::fs::remove_file(&path);
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    let _ = std::fs::remove_file(&path);
-    driver_running()
-}
-
 /// Validate both the kernel filter and the HidCerberus API before claiming
 /// physical-device hiding is active. A successful HTTP request alone is not
 /// enough: HidCerberus can be running while the filter driver is stopped.
@@ -123,31 +73,6 @@ pub fn hiding_ready() -> Result<(), String> {
         return Err("HidGuardian 内核驱动未运行".to_owned());
     }
     whitelist_add(std::process::id())
-}
-
-/// 确认 HidCerberus HTTP 服务可用；若不可用则借管理员权限尝试启动。
-pub fn ensure_service() -> bool {
-    if whitelist_add(std::process::id()).is_ok() {
-        return true;
-    }
-    let Some(path) = write_elevated_helper() else {
-        return false;
-    };
-    let escaped = path.to_string_lossy().replace('\'', "''");
-    let command = format!(
-        "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{escaped}' -Verb RunAs -Wait -WindowStyle Hidden"
-    );
-    let _ = hidden_command("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &command,
-        ])
-        .status();
-    let _ = std::fs::remove_file(&path);
-    whitelist_add(std::process::id()).is_ok()
 }
 
 /// 从 Windows HID 设备接口路径生成 HidGuardian 使用的硬件 ID。
