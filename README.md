@@ -59,7 +59,7 @@ BetterJoy-Rust-rewrite 使用原生 Win32 界面（不依赖 .NET 或外部 GUI 
 实体手柄屏蔽由 [nefarius/HidHide](https://github.com/nefarius/HidHide) 驱动实现，替代了旧版使用的 HidGuardian/HidCerberus：
 
 - `hide_physical_controller` 默认 `false`（与原版 `UseHIDG` 一致），需手动开启。
-- Inno Setup 安装包内置 HidHide 1.5.230 驱动（安装程序中默认勾选的「安装 HidHide 驱动」组件，MIT 许可见 `installer/vendor/HidHide-LICENSE.txt`）。**仅在首次安装时弹一次管理员授权**，之后启动程序、开启/关闭屏蔽、插拔手柄都不会再弹 UAC。
+- Inno Setup 安装包内置 HidHide 1.5.230 驱动（安装程序中默认勾选的「安装 HidHide 驱动」组件，MIT 许可见 `installer/vendor/HidHide-LICENSE.txt`）。**仅在首次安装时弹一次管理员授权**，之后启动程序、开启/关闭屏蔽、插拔手柄都不会再弹 UAC；静默安装（`/VERYSILENT`）时会跳过该驱动组件。
 - 开启方式：在配置面板打开「屏蔽原手柄」，或在 `betterjoy.toml` 中设置 `hide_physical_controller=true` 并点击「应用配置」，然后**重新插拔手柄**让 HidHide 过滤驱动生效；游戏将只看到虚拟 Xbox 360 手柄。
 - 程序退出或关闭屏蔽时会自动移除本次添加的设备隐藏项与自身白名单；卸载本程序不会卸载 HidHide 驱动（共享驱动，其他软件可能仍在使用）。
 - HidHide 自带的「Configuration Client」图形界面与本程序使用的 HidHideCLI 互斥，使用时请先关闭该窗口。
