@@ -402,7 +402,7 @@ fn run_runtime(
                         }
                     }
                     UiCommand::Shutdown => {
-                        manager.cleanup_hid_guardian();
+                        manager.cleanup_hidhide();
                         if config.auto_power_off {
                             manager.power_off_all();
                             let _ = manager.poll(Duration::from_millis(0));

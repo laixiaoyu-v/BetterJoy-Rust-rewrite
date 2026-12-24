@@ -33,7 +33,7 @@ BetterJoy-Rust-rewrite 使用原生 Win32 界面（不依赖 .NET 或外部 GUI 
 - **DSU/Cemuhook 体感服务**：支持 UDP 查询、订阅与手柄/体感数据推送，可配合 Cemu 等模拟器使用。
 - **体感输出与校准**：关闭 / 鼠标 / 左摇杆 / 右摇杆四种模式，支持灵敏度调节、Madgwick AHRS、自动校准以及重新居中/激活触发映射。
 - **特殊按键映射**：Capture、Home 等按键可映射为键盘按键、鼠标按钮或手柄按钮位，界面支持按键捕获和下拉选择。
-- **HidGuardian 支持**：连接后可通过 HidGuardian 自动屏蔽实体手柄，仅保留虚拟手柄（默认关闭，与原版 `UseHIDG` 一致；需预先以管理员安装 HidGuardian 驱动与 HidCerberus 服务）。
+- **HidHide 支持**：连接后可通过 HidHide 自动屏蔽实体手柄，仅保留虚拟手柄（默认关闭，与原版 `UseHIDG` 一致；Inno Setup 安装包内置 HidHide 驱动，仅安装时需要一次管理员授权，运行程序不再弹 UAC）。
 - **配置与方案管理**：使用 `betterjoy.toml` 保存全部设置，支持多个配置方案的新增、重命名、删除、切换与应用。
 - **原生中文界面**：四个手柄槽位、日志框、可滚动配置表格、四选项卡体感模式选择；Windows 11 上使用 DWM Acrylic 毛玻璃背景、圆角与阴影，自绘标题栏仅保留最小化与关闭按钮。
 
@@ -51,7 +51,7 @@ BetterJoy-Rust-rewrite 使用原生 Win32 界面（不依赖 .NET 或外部 GUI 
 
 - 系统为 Windows x64。
 - 虚拟 Xbox 360 手柄需要安装 [ViGEmBus](https://github.com/nefarius/ViGEmBus) 驱动。
-- 如需自动屏蔽实体手柄，需要以管理员身份预先安装 HidGuardian 驱动并运行 HidCerberus 服务（默认关闭，与原版 `UseHIDG` 一致）。
+- 如需自动屏蔽实体手柄，可在安装程序中选择安装内置的 HidHide 驱动（仅安装时授权一次），然后在配置面板开启「屏蔽原手柄」并重新插拔手柄；默认关闭，与原版 `UseHIDG` 一致。
 - Windows 11 的 Acrylic 透明效果需要系统开启透明效果；不支持时会自动回退为纯浅色背景。
 
 ## 快速开始
@@ -89,7 +89,7 @@ betterjoy.exe --help
 | `gyro_output_mode` | 体感输出：`none` / `mouse` / `joy_left` / `joy_right`（默认 `joy_right`） |
 | `gyro_mouse_sensitivity_x/y`、`gyro_stick_sensitivity_x/y`、`gyro_stick_reduction` | 体感灵敏度与摇杆缩减系数 |
 | `use_filtered_imu`、`ahrs_beta` | 融合姿态与 AHRS 参数 |
-| `hide_physical_controller` | 通过 HidGuardian 自动屏蔽实体手柄（默认 `false`；需预先安装 HidGuardian 驱动与 HidCerberus 服务） |
+| `hide_physical_controller` | 通过 HidHide 自动屏蔽实体手柄（默认 `false`；安装包内置 HidHide 驱动，运行时无需 UAC） |
 | `home_led_on`、`use_incremental_lights` | Pro 手柄 LED 设置 |
 | `auto_power_off`、`power_off_inactivity`、`home_long_power_off` | 自动关机策略 |
 | `capture`、`home`、`reset_mouse`、`active_gyro` | 特殊按键映射：`0` 禁用、`key_<VK>`、`mse_<0..5>`、`joy_<0..31>` |
@@ -139,7 +139,7 @@ docs/images/     README 使用的实际运行截图
 ## 当前限制
 
 - 手柄 HID 接入目前仅支持 Pro Controller；由于缺少 Joy-Con 实机，Joy-Con 左右合并功能已裁剪；SNES/N64 手柄虚拟输出暂不实现（个人暂无使用需求）；DualShock 4 虚拟输出尚未移植，后续补充。
-- 虚拟 Xbox 手柄依赖 ViGEmBus；HidGuardian 自动屏蔽默认关闭，需预先以管理员安装 HidGuardian 驱动并运行 HidCerberus 服务。
+- 虚拟 Xbox 手柄依赖 ViGEmBus；HidHide 自动屏蔽默认关闭，需安装 HidHide 驱动（安装包内置可选组件），开启后需重新插拔手柄生效。
 - Acrylic 效果仅在支持的系统与开启透明效果时生效，否则回退为纯浅色背景。
 
 ## 致谢与许可
@@ -151,5 +151,6 @@ docs/images/     README 使用的实际运行截图
 - [rajkosto/ScpToolkit](https://github.com/rajkosto/ScpToolkit)：DSU/UDP 服务参考
 - [mfosse/JoyCon-Driver](https://github.com/mfosse/JoyCon-Driver)、[Looking-Glass/JoyconLib](https://github.com/Looking-Glass/JoyconLib)：Joy-Con 协议研究
 - [nefarius/ViGEmBus](https://github.com/nefarius/ViGEmBus)：虚拟 Xbox 手柄驱动
+- [nefarius/HidHide](https://github.com/nefarius/HidHide)：实体手柄屏蔽驱动（安装包内置，MIT 许可见 `installer/vendor/HidHide-LICENSE.txt`）
 - [dekuNukem/Nintendo_Switch_Reverse_Engineering](https://github.com/dekuNukem/Nintendo_Switch_Reverse_Engineering)：Switch 手柄逆向资料
 - 图标原作者 Chad Remsing、Mark Davis、Amy Alexander（来自 The Noun Project，已修改）

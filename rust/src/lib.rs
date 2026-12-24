@@ -5,7 +5,7 @@ pub mod config;
 pub mod controller;
 pub mod dsu;
 pub mod hid;
-pub mod hidguardian;
+pub mod hidhide;
 pub mod imu;
 #[cfg(windows)]
 pub mod keyinput;

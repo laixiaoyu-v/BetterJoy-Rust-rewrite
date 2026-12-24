@@ -29,9 +29,9 @@
 //!   `GyroStickReduction`，默认 40.0/10.0/1.5；灵敏度允许负值反转方向）。
 //! - `ahrs_beta`：Madgwick AHRS 的 beta 参数（原版 `AHRS_beta`，默认 0.05，范围
 //!   [`MIN_AHRS_BETA`]..=[`MAX_AHRS_BETA`]）。
-//! - `hide_physical_controller`：连接手柄后是否通过 HidGuardian 自动屏蔽实体手柄，
-//!   只让游戏看到虚拟 Xbox 手柄（原版 `UseHIDG`，默认 false；需要预先以管理员安装
-//!   HidGuardian 驱动与 HidCerberus 服务）。旧键 `use_hidg` 仍兼容。
+//! - `hide_physical_controller`：连接手柄后是否通过 HidHide 自动屏蔽实体手柄，
+//!   只让游戏看到虚拟 Xbox 手柄（默认 false；安装包内置 HidHide 驱动，无需运行时 UAC）。
+//!   旧键 `use_hidg` 仍兼容。
 //! - `home_led_on`、`use_incremental_lights`：Pro 手柄 HOME LED 与玩家指示灯（原版
 //!   `HomeLEDOn`/`UseIncrementalLights`，默认 true）。
 //! - `auto_power_off`、`power_off_inactivity`、`home_long_power_off`：自动关机策略
@@ -131,7 +131,7 @@ pub const DEFAULT_AHRS_BETA: f32 = 0.05;
 pub const MIN_AHRS_BETA: f32 = 0.0;
 /// 允许的最大 AHRS beta。
 pub const MAX_AHRS_BETA: f32 = 10.0;
-/// 默认是否自动通过 HidGuardian 屏蔽实体手柄（与原版 `UseHIDG` 一致，默认关闭）。
+/// 默认是否自动通过 HidHide 屏蔽实体手柄（与原版 `UseHIDG` 一致，默认关闭）。
 pub const DEFAULT_HIDE_PHYSICAL_CONTROLLER: bool = false;
 /// 默认是否常亮 HOME LED（原版 `HomeLEDOn`）。
 pub const DEFAULT_HOME_LED_ON: bool = true;
@@ -377,7 +377,7 @@ pub struct Config {
     pub use_filtered_imu: bool,
     /// Madgwick AHRS beta（原版 `AHRS_beta`，默认 0.05）。
     pub ahrs_beta: f32,
-    /// 是否通过 HidGuardian 自动屏蔽实体手柄（原版 `UseHIDG`，默认 false）。
+    /// 是否通过 HidHide 自动屏蔽实体手柄（原版 `UseHIDG`，默认 false）。
     pub hide_physical_controller: bool,
     /// 是否常亮 HOME LED（原版 `HomeLEDOn`）。
     pub home_led_on: bool,
@@ -940,7 +940,7 @@ gyro_stick_reduction={gyro_stick_reduction}
 use_filtered_imu={use_filtered_imu}
 # Madgwick AHRS beta（原版 AHRS_beta，范围 {beta_min}..={beta_max}，默认 {beta_default}）
 ahrs_beta={ahrs_beta}
-# 是否连接后自动通过 HidGuardian 屏蔽实体手柄，只保留虚拟 Xbox 手柄（原版 UseHIDG，默认 false；需预先安装 HidGuardian 驱动与 HidCerberus 服务）
+# 是否连接后自动通过 HidHide 屏蔽实体手柄，只保留虚拟 Xbox 手柄（原版 UseHIDG，默认 false；驱动由安装包内置，无需运行时 UAC）
 hide_physical_controller={hide_physical_controller}
 # 是否常亮 HOME LED（原版 HomeLEDOn，默认 true）
 home_led_on={home_led_on}

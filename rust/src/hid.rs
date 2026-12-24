@@ -243,8 +243,8 @@ pub struct ControllerManager {
     api: HidApi,
     pool: ControllerPool,
     hide_physical: bool,
-    hid_guardian_active: bool,
-    blocked_hwids: HashSet<String>,
+    hidhide_active: bool,
+    blocked_devices: HashSet<String>,
 }
 
 struct ControllerPool {
@@ -317,52 +317,51 @@ impl ControllerManager {
             api: HidApi::new()?,
             pool: ControllerPool::new(),
             hide_physical: false,
-            hid_guardian_active: false,
-            blocked_hwids: HashSet::new(),
+            hidhide_active: false,
+            blocked_devices: HashSet::new(),
         })
     }
 
-    /// 是否在连接手柄后通过 HidGuardian 自动屏蔽实体手柄。
+    /// 是否在连接手柄后通过 HidHide 自动屏蔽实体手柄。
     ///
-    /// 启用时会先把当前进程 PID 加入 HidCerberus 白名单，再在每次打开新手柄前
-    /// 把该设备硬件 ID 加入 affected 列表，使游戏只能看到虚拟 Xbox 手柄。
+    /// 启用时会把自身加入 HidHide 应用白名单，再在每次打开新手柄前
+    /// 把该设备的实例路径加入隐藏列表，使游戏只能看到虚拟 Xbox 手柄。
     pub fn set_hide_physical_controller(&mut self, enabled: bool) -> String {
         self.hide_physical = enabled;
         if !enabled {
-            self.cleanup_hid_guardian();
-            return "已关闭自动屏蔽原手柄（HidGuardian）。".to_owned();
+            self.cleanup_hidhide();
+            return "已关闭自动屏蔽原手柄（HidHide）。".to_owned();
         }
-        // Do not report hiding as active just because the user-mode API
-        // accepted the PID: the filter driver must actually be loaded too.
-        // 与原版一致：不主动弹 UAC 提权，仅在已有管理员权限时尝试直接启动驱动。
-        if !crate::hidguardian::driver_running() {
-            let _ = crate::hidguardian::try_start_driver_direct();
-        }
-        match crate::hidguardian::hiding_ready() {
+        match std::env::current_exe()
+            .map_err(|error| format!("无法获取当前程序路径：{error}"))
+            .and_then(|exe| crate::hidhide::enable(&exe))
+        {
             Ok(()) => {
-                self.hid_guardian_active = true;
-                "已启用 HidGuardian：连接手柄后将自动屏蔽实体手柄输出，仅保留虚拟 Xbox 手柄。"
+                self.hidhide_active = true;
+                "已启用 HidHide：连接手柄后将自动屏蔽实体手柄输出，仅保留虚拟 Xbox 手柄。重新插拔手柄后生效。"
                     .to_owned()
             }
             Err(error) => {
-                self.hid_guardian_active = false;
+                self.hidhide_active = false;
                 format!(
-                    "无法启用 HidGuardian 自动屏蔽原手柄：{error}。请以管理员身份安装并启动 HidGuardian 驱动与 HidCerberus 服务，或以管理员身份运行本程序；游戏可能同时识别实体手柄。"
+                    "无法启用 HidHide 自动屏蔽原手柄：{error}。请确认已安装 HidHide 驱动（安装包内置）；游戏可能同时识别实体手柄。"
                 )
             }
         }
     }
 
-    /// 移除本次运行添加的 HidGuardian 屏蔽项并取消本进程白名单。
-    pub fn cleanup_hid_guardian(&mut self) {
-        if !self.hid_guardian_active {
+    /// 移除本次运行添加的 HidHide 设备隐藏项并取消本程序白名单。
+    pub fn cleanup_hidhide(&mut self) {
+        if !self.hidhide_active {
             return;
         }
-        for hwid in std::mem::take(&mut self.blocked_hwids) {
-            let _ = crate::hidguardian::affected_remove(&hwid);
+        let devices: Vec<String> = std::mem::take(&mut self.blocked_devices)
+            .into_iter()
+            .collect();
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = crate::hidhide::disable(&exe, &devices);
         }
-        let _ = crate::hidguardian::whitelist_remove(std::process::id());
-        self.hid_guardian_active = false;
+        self.hidhide_active = false;
     }
 
     /// Enumerate Nintendo Switch controllers and initialize each newly found pad
@@ -403,17 +402,17 @@ impl ControllerManager {
                 continue;
             }
             self.pool.slot_waiting.remove(&path_bytes);
-            if self.hide_physical && self.hid_guardian_active {
+            if self.hide_physical && self.hidhide_active {
                 let path_text = path.to_string_lossy();
-                if let Some(hwid) = crate::hidguardian::hwid_from_path(&path_text) {
-                    if !self.blocked_hwids.contains(&hwid) {
-                        match crate::hidguardian::affected_add(&hwid) {
+                if let Some(device) = crate::hidhide::instance_path_from_interface(&path_text) {
+                    if !self.blocked_devices.contains(&device) {
+                        match crate::hidhide::hide_device(&device) {
                             Ok(()) => {
-                                self.blocked_hwids.insert(hwid.clone());
-                                messages.push(format!("已通过 HidGuardian 屏蔽原手柄：{hwid}"));
+                                self.blocked_devices.insert(device.clone());
+                                messages.push(format!("已通过 HidHide 屏蔽原手柄：{device}"));
                             }
                             Err(error) => {
-                                messages.push(format!("无法屏蔽原手柄 {hwid}：{error}"));
+                                messages.push(format!("无法屏蔽原手柄 {device}：{error}"));
                             }
                         }
                     }
@@ -523,7 +522,7 @@ impl ControllerManager {
 
 impl Drop for ControllerManager {
     fn drop(&mut self) {
-        self.cleanup_hid_guardian();
+        self.cleanup_hidhide();
     }
 }
 

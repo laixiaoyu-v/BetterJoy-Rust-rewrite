@@ -28,12 +28,15 @@ Name: "chinesesimplified"; MessagesFile: "{#SourcePath}\ChineseSimplified.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加快捷方式："; Flags: unchecked
+Name: "hidhide"; Description: "安装 HidHide 驱动（自动屏蔽实体手柄，仅安装时需要一次管理员授权）"; GroupDescription: "附加组件："
 
 [Files]
 Source: "{#SourceDir}\betterjoy.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\betterjoy.toml"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "{#SourcePath}\vendor\HidHide_1.5.230_x64.exe"; DestDir: "{app}\vendor"; Flags: ignoreversion
+Source: "{#SourcePath}\vendor\HidHide-LICENSE.txt"; DestDir: "{app}\vendor"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\BetterJoy-Rust-rewrite"; Filename: "{app}\betterjoy.exe"; WorkingDir: "{app}"
@@ -48,3 +51,4 @@ Type: files; Name: "{group}\BetterJoy Rust x64.lnk"
 Type: files; Name: "{group}\BetterJoy.lnk"
 
 [Run]
+Filename: "{app}\vendor\HidHide_1.5.230_x64.exe"; Parameters: "/exenoui /qn /norestart"; StatusMsg: "正在安装 HidHide 驱动..."; Tasks: hidhide; Flags: waituntilterminated

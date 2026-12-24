@@ -12,7 +12,7 @@
 - **体感输出**：关闭 / 鼠标 / 左摇杆 / 右摇杆四种模式，体感鼠标灵敏度、摇杆灵敏度与缩减系数、Madgwick AHRS、体感鼠标重新居中与激活触发映射。
 - **体感自动校准**：只连接一只 Pro 手柄后点击“自动校准”，将手柄平放；4 秒倒计时后采样 3 秒，按手柄 MAC 保存到配置文件旁的 `imu-calibration.csv` 并立即生效。
 - **特殊按键映射**：Capture / Home 可映射为键盘按键、鼠标按钮（`mse_*`）或手柄按钮位（`joy_*`），界面支持按键捕获与下拉选择。
-- **HidGuardian**：默认关闭（与原版 `UseHIDG` 一致），开启后可自动通过 HidGuardian 屏蔽实体手柄，仅保留虚拟 Xbox 手柄；需预先以管理员安装 HidGuardian 驱动与 HidCerberus 服务，程序不会主动请求 UAC 提权。
+- **HidHide**：默认关闭（与原版 `UseHIDG` 一致），开启后通过 HidHideCLI 将实体手柄设备实例加入隐藏列表、把自身加入应用白名单，仅保留虚拟 Xbox 手柄；Inno Setup 安装包内置 HidHide 驱动（可选组件，仅安装时授权一次），运行时无需 UAC 提权。
 - **电源与灯光**：HOME LED、递增玩家指示灯、无操作自动关机、长按 HOME/Capture 关机。
 - **配置文件与方案**：`betterjoy.toml`（UTF-8 `key=value`）保存全部设置，支持多个配置方案（新增、重命名、删除、切换、应用），方案保存在配置文件旁的 `betterjoy-profiles/` 目录。
 - **主界面**：四个手柄槽位、日志框、被动扫描/托盘启动开关、可滚动配置表格（开关、输入框、体感模式选项卡、映射下拉框）、自动校准与最小化到托盘按钮、系统托盘图标。
@@ -45,7 +45,7 @@ betterjoy.exe --help
 | `gyro_output_mode` | 体感输出：`none` / `mouse` / `joy_left` / `joy_right`（默认 `joy_right`） |
 | `gyro_mouse_sensitivity_x/y`、`gyro_stick_sensitivity_x/y`、`gyro_stick_reduction` | 体感灵敏度与摇杆缩减系数 |
 | `use_filtered_imu`、`ahrs_beta` | 融合姿态与 AHRS 参数 |
-| `hide_physical_controller` | 通过 HidGuardian 自动屏蔽实体手柄（默认 `false`；需预先安装 HidGuardian 驱动与 HidCerberus 服务） |
+| `hide_physical_controller` | 通过 HidHide 自动屏蔽实体手柄（默认 `false`；安装包内置 HidHide 驱动，运行时无需 UAC） |
 | `home_led_on`、`use_incremental_lights` | Pro 手柄 LED 设置 |
 | `auto_power_off`、`power_off_inactivity`、`home_long_power_off` | 自动关机策略 |
 | `capture`、`home`、`reset_mouse`、`active_gyro` | 特殊按键/体感触发映射：`0` 禁用、`key_<VK>`、`mse_<0..5>`、`joy_<0..31>` |
@@ -78,5 +78,5 @@ cargo build --release --target x86_64-pc-windows-msvc
 ## 当前限制
 
 - 手柄 HID 接入目前仅支持 Pro Controller；由于缺少 Joy-Con 实机，Joy-Con 左右合并功能已裁剪；SNES/N64 手柄虚拟输出暂不实现（个人暂无使用需求）；DualShock 4 虚拟输出尚未移植，后续补充。
-- 虚拟 Xbox 手柄需要安装 ViGEmBus；HidGuardian 自动屏蔽默认关闭，需预先以管理员安装 HidGuardian 驱动并运行 HidCerberus 服务；缺少对应组件时程序仍可启动并给出错误提示，不会主动弹出 UAC 提权窗口。
+- 虚拟 Xbox 手柄需要安装 ViGEmBus；HidHide 自动屏蔽默认关闭，需安装 HidHide 驱动（安装包内置可选组件），开启后需重新插拔手柄生效；缺少对应组件时程序仍可启动并给出错误提示，不会主动弹出 UAC 提权窗口。
 - 原项目采用 MIT 许可；请同时遵守仓库 `LICENSE` 和第三方依赖许可。

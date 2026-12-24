@@ -244,7 +244,7 @@ jobs:
 
           ## 使用说明
 
-          虚拟 Xbox 手柄需要安装 ViGEmBus；HidGuardian 自动屏蔽默认关闭，需预先以管理员安装 HidGuardian 驱动并运行 HidCerberus 服务。详细说明、配置项和当前限制见包内 `README.md`。
+          虚拟 Xbox 手柄需要安装 ViGEmBus；HidHide 自动屏蔽默认关闭，安装包内置 HidHide 驱动（可选组件），开启后需重新插拔手柄生效。详细说明、配置项和当前限制见包内 `README.md`。
           '@
           [System.IO.File]::WriteAllText($notesPath, $notes, [System.Text.UTF8Encoding]::new($false))
 
