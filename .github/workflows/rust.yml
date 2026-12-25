@@ -78,6 +78,8 @@ jobs:
 
           dsu_listen_address=127.0.0.1:26760
           enable_dsu=true
+          enable_diagnostics=false
+          show_log=true
           diagnostics_interval_ms=2000
           enable_xbox_output=true
           enable_rumble=true
@@ -87,13 +89,25 @@ jobs:
           swap_xy=false
           passive_scan=true
           start_in_tray=false
+          enable_gyro=true
           gyro_output_mode=joy_right
+          # 以下为 0.3.0 新增或调整的体感/摇杆配置
+          # 体感鼠标灵敏度：像素/弧度（50..=2000）；摇杆灵敏度：摇杆偏移量/弧度（-1000..=1000，负值反转）
+          # 摇杆预设：柔和 40/10、标准 80/20、灵敏 160/40；旧版原始模式 6/6 约等于 344/344
           gyro_mouse_sensitivity_x=1200
           gyro_mouse_sensitivity_y=800
           gyro_stick_sensitivity_x=40
           gyro_stick_sensitivity_y=10
           gyro_stick_reduction=1.5
+          # 仅原始 IMU 模式生效的摇杆 EMA 平滑（0=关闭，最大 95）
+          gyro_stick_smoothing=0
+          # 物理摇杆径向死区覆盖（原始 12 位坐标，0=自动使用出厂值/回退 200，最大 1000）
+          stick_deadzone_left=0
+          stick_deadzone_right=0
+          # 是否使用融合姿态（false 时跳过 AHRS，直接用 3 组 IMU 样本平均角速度 × 实际 dt）
           use_filtered_imu=true
+          # 静止 IMU 偏置自动补偿与慢漂移自校准（按 MAC 保存到 imu-auto-calibration.csv）
+          auto_imu_bias=true
           ahrs_beta=0.05
           hide_physical_controller=false
           home_led_on=true
@@ -104,8 +118,9 @@ jobs:
           # 特殊键映射：0=禁用；key_<虚拟键码>；mse_<WindowsInput鼠标按钮号>；joy_<目标位0..31>
           capture=0
           home=0
-          reset_mouse=joy_10
+          reset_mouse=0
           active_gyro=0
+          gyro_hold_toggle=true
           '@
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           [System.IO.File]::WriteAllText((Join-Path $stagingDir 'betterjoy.toml'), $sampleConfig + "`n", $utf8NoBom)
@@ -227,12 +242,15 @@ jobs:
 
           Windows x64 版本，使用原生 Win32 界面（不依赖外部 GUI 框架）。
 
-          ## v0.2.0 更新
+          ## v0.3.0 更新
 
-          - 软件更名为 BetterJoyR，版本号升级至 v0.2.0
-          - 实体手柄屏蔽改用 HidHide：安装包内置驱动（仅安装时一次管理员授权），Rust 应用直接通过 IOCTL 管理白名单与隐藏列表，不再依赖 HidGuardian/HidCerberus 或 HidHideCLI/图形客户端，运行时无 UAC
-          - 修复被动扫描下蓝牙 Pro 手柄「先打开软件、再开启手柄」无法自动连接的问题
-          - README 新增实际运行截图（不同壁纸下的 Acrylic 效果）与 HidHide 使用说明
+          - **体感鼠标修复与统一单位**：修复原始模式灵敏度少乘 500 倍的问题，修正 X/Y 方向；原始与融合模式统一为「弧度 × 灵敏度」，单位像素/弧度（范围 50..=2000，默认 1200/800）；角速度死区 0.04 rad/s 按实际报告间隔换算
+          - **体感摇杆修复与单位统一**：修正 X 轴方向，原始与融合模式统一按「弧度 × 灵敏度」计算（范围 -1000..=1000，默认 40/10；旧版 raw 6/6 约等于 344/344；预设柔和 40/10、标准 80/20、灵敏 160/40）；界面补充单位标签
+          - **原始模式平滑**：新增 `gyro_stick_smoothing`（0..=95，默认 0，仅原始 IMU 模式生效的 EMA 平滑）
+          - **体感融合优化**：每份 0x30 报告解析并积分全部 3 组 5 ms IMU 样本；使用四元数局部增量替代欧拉角差，修复大倾角/侧握串轴；关闭融合时跳过 AHRS 更新；切换配置/模式时重置体感基线与激活状态
+          - **体感总开关与激活方式**：新增 `enable_gyro` 总开关与 `gyro_hold_toggle`（默认按住激活，false 为按一下切换）；Capture/Home/重新居中/激活体感四个特殊按键默认全部未配置，映射菜单支持「未配置」
+          - **物理摇杆死区**：读取手柄出厂径向死区（0x6086/0x6098，异常回退 200），采用缩放径向死区（死区内归零、死区外重新铺满 ±1，无边缘跳变）；新增 `stick_deadzone_left/right` 覆盖项（0=自动，1..=1000）
+          - **静止 IMU 偏置自动补偿**：新增 `auto_imu_bias`（默认 true）；连接后首次静止约 1.2 秒快速吸收初始残差，之后连续静止约 3 秒以 10% EMA 慢速修正漂移；加速度计仅平放时学习；按 MAC 保存到 `imu-auto-calibration.csv`，界面提供开关与「重置自动补偿」按钮，手动「自动校准」仍可重建基准
 
           ## 发布文件
 
@@ -245,7 +263,7 @@ jobs:
           - Nintendo Switch Pro Controller HID 接入，按键/摇杆/电量/IMU 解码
           - ViGEmBus Xbox 360 虚拟手柄输出与震动回传
           - DSU/Cemuhook UDP 体感服务
-          - 体感输出模式（关闭 / 鼠标 / 左摇杆 / 右摇杆）、体感自动校准、特殊按键映射
+          - 体感输出模式（关闭 / 鼠标 / 左摇杆 / 右摇杆）、原始/融合模式、灵敏度与平滑、物理摇杆死区、手动自动校准与静止偏置自动补偿、特殊按键映射
           - 原生 Win32 中文主界面、DWM Acrylic 外观、配置方案管理
           - `betterjoy.toml` 配置与安装包
 

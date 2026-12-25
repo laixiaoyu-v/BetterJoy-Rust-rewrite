@@ -5,11 +5,12 @@ use std::time::{Duration, Instant};
 
 use hidapi::{HidApi, HidDevice, HidError};
 
+use crate::config::MAX_STICK_DEADZONE;
 use crate::controller::{ControllerInfo, ControllerState};
-use crate::imu::MotionFusion;
+use crate::imu::{MotionFusion, MOTION_TIMESTAMP_WRAP_US};
 use crate::report::{
-    parse_report_with_calibrations, parse_stick_calibration, StickCalibration,
-    REPORT_ID_SIMPLE_HID, REPORT_ID_STANDARD_FULL, REPORT_ID_SUBCOMMAND_REPLY,
+    parse_report_with_calibrations, parse_standard_report_imu_samples, parse_stick_calibration,
+    StickCalibration, REPORT_ID_SIMPLE_HID, REPORT_ID_STANDARD_FULL, REPORT_ID_SUBCOMMAND_REPLY,
     STICK_CALIBRATION_LEN,
 };
 use crate::{NINTENDO_VENDOR_ID, PRODUCT_PRO_CONTROLLER};
@@ -41,6 +42,13 @@ const STICK_CALIBRATION_USER_LEFT: u16 = 0x8012;
 const STICK_CALIBRATION_FACTORY_LEFT: u16 = 0x603d;
 const STICK_CALIBRATION_USER_RIGHT: u16 = 0x801d;
 const STICK_CALIBRATION_FACTORY_RIGHT: u16 = 0x6046;
+/// Factory stick deadzone records (16 bytes; 12-bit value in bytes 3-4).
+const STICK_DEADZONE_LEFT: u16 = 0x6086;
+const STICK_DEADZONE_RIGHT: u16 = 0x6098;
+const STICK_DEADZONE_READ_LEN: u8 = 16;
+/// Fallback radial deadzone in raw 12-bit counts when the factory record is
+/// missing or invalid (matches the original App.config `deadzone=200`).
+pub const FALLBACK_STICK_DEADZONE: u16 = 200;
 const SUBCOMMAND_ATTEMPTS: usize = 5;
 const SUBCOMMAND_READ_ATTEMPTS: usize = 10;
 /// Total time allowed for all initialization subcommands of one controller, so
@@ -227,6 +235,11 @@ pub struct ConnectedController {
     last_report_id: Option<u8>,
     /// Per-device Madgwick fusion, reset whenever the controller reconnects.
     motion: MotionFusion,
+    /// Whether the runtime currently consumes fused orientation (filtered IMU).
+    use_filtered_imu: bool,
+    /// Factory deadzones read from SPI; `calibrations[i].deadzone` holds the
+    /// effective value after applying any configured override.
+    factory_deadzones: [u16; 2],
     imu_gyro_bias: [f32; 3],
     imu_accel_bias: [f32; 3],
 }
@@ -258,6 +271,11 @@ struct ControllerPool {
     rumble_high_hz: f64,
     /// Madgwick AHRS beta (original `AHRS_beta`).
     ahrs_beta: f32,
+    /// Whether fused orientation is needed (raw mode skips AHRS integration).
+    use_filtered_imu: bool,
+    /// Configured raw deadzone overrides (0 = automatic factory/fallback 200).
+    stick_deadzone_left: u16,
+    stick_deadzone_right: u16,
     /// HOME LED and incremental player lights (original `HomeLEDOn`/`UseIncrementalLights`).
     home_led_on: bool,
     use_incremental_lights: bool,
@@ -290,13 +308,44 @@ impl ConnectedController {
                     self.simple_mode = false;
                 }
                 if report_id == REPORT_ID_STANDARD_FULL && report.len() >= FULL_REPORT_IMU_MIN_LEN {
-                    for axis in 0..3 {
-                        state.gyro[axis] -= self.imu_gyro_bias[axis];
-                        state.accel[axis] -= self.imu_accel_bias[axis];
+                    if let Some(mut samples) = parse_standard_report_imu_samples(report) {
+                        let mut sum_gyro = [0.0_f32; 3];
+                        let mut sum_accel = [0.0_f32; 3];
+                        for sample in &mut samples {
+                            for axis in 0..3 {
+                                sample.gyro[axis] -= self.imu_gyro_bias[axis];
+                                sample.accel[axis] -= self.imu_accel_bias[axis];
+                                sum_gyro[axis] += sample.gyro[axis];
+                                sum_accel[axis] += sample.accel[axis];
+                            }
+                        }
+                        // Raw gyro output uses the average angular velocity of
+                        // the three 5 ms samples; the measured report dt then
+                        // reconstructs the integrated rotation.
+                        state.gyro = sum_gyro.map(|value| value / 3.0);
+                        state.accel = sum_accel.map(|value| value / 3.0);
+                        if self.use_filtered_imu {
+                            let base = state.motion_timestamp_us;
+                            let mut orientation = self.motion.quaternion();
+                            for (index, sample) in samples.iter().enumerate() {
+                                // Sample 2 (newest) keeps the report timestamp;
+                                // older samples are 5 ms/10 ms earlier.
+                                let timestamp =
+                                    (base + MOTION_TIMESTAMP_WRAP_US + index as u64 * 5_000)
+                                        .wrapping_sub(10_000)
+                                        % MOTION_TIMESTAMP_WRAP_US;
+                                orientation =
+                                    self.motion.update(timestamp, sample.gyro, sample.accel);
+                            }
+                            state.orientation = orientation;
+                        } else {
+                            // Raw mode does not consume fused orientation;
+                            // skip the AHRS integration work entirely.
+                            state.orientation = self.motion.quaternion();
+                        }
+                    } else {
+                        state.orientation = self.motion.quaternion();
                     }
-                    state.orientation =
-                        self.motion
-                            .update(state.motion_timestamp_us, state.gyro, state.accel);
                 } else {
                     // Reports without an IMU block preserve the last fused pose
                     // and do not advance the fusion timestamp baseline.
@@ -459,8 +508,45 @@ impl ControllerManager {
         self.pool.controllers()
     }
 
-    /// Apply per-controller stationary IMU bias corrections.
+    /// Configure whether fused orientation is produced. Disabling skips the
+    /// per-report Madgwick updates (raw mode) and resets any stale pose.
+    pub fn set_use_filtered_imu(&mut self, enabled: bool) {
+        self.pool.use_filtered_imu = enabled;
+        for controller in &mut self.pool.connected {
+            if controller.use_filtered_imu != enabled {
+                controller.use_filtered_imu = enabled;
+                controller.motion.reset();
+                controller.info.state.orientation = [1.0, 0.0, 0.0, 0.0];
+            }
+        }
+    }
+
+    /// Configure raw radial deadzone overrides (0 = use factory value, with a
+    /// 200-count fallback). Updates already connected controllers immediately.
+    pub fn set_stick_deadzones(&mut self, left: u16, right: u16) {
+        self.pool.set_stick_deadzones(left, right);
+    }
+
+    /// Apply per-controller stationary IMU bias corrections and reset the
+    /// orientation filter (used by manual calibration / initial connect).
     pub fn set_imu_bias(&mut self, mac: [u8; 6], gyro: [f32; 3], accel: [f32; 3]) -> bool {
+        self.apply_imu_bias(mac, gyro, accel, true)
+    }
+
+    /// Apply a small automatic bias correction without resetting the fused
+    /// orientation; used by slow drift compensation so DSU attitude does not
+    /// jump while the filter adapts to the corrected samples.
+    pub fn update_imu_bias(&mut self, mac: [u8; 6], gyro: [f32; 3], accel: [f32; 3]) -> bool {
+        self.apply_imu_bias(mac, gyro, accel, false)
+    }
+
+    fn apply_imu_bias(
+        &mut self,
+        mac: [u8; 6],
+        gyro: [f32; 3],
+        accel: [f32; 3],
+        reset_motion: bool,
+    ) -> bool {
         let Some(controller) = self
             .pool
             .connected
@@ -472,7 +558,9 @@ impl ControllerManager {
         if controller.imu_gyro_bias != gyro || controller.imu_accel_bias != accel {
             controller.imu_gyro_bias = gyro;
             controller.imu_accel_bias = accel;
-            controller.motion.reset();
+            if reset_motion {
+                controller.motion.reset();
+            }
         }
         true
     }
@@ -527,6 +615,19 @@ impl Drop for ControllerManager {
 }
 
 impl ControllerPool {
+    /// Update raw radial deadzone overrides (0 = automatic factory/fallback)
+    /// and apply them to already connected controllers immediately.
+    fn set_stick_deadzones(&mut self, left: u16, right: u16) {
+        self.stick_deadzone_left = left;
+        self.stick_deadzone_right = right;
+        for controller in &mut self.connected {
+            controller.calibrations[0].deadzone =
+                resolve_stick_deadzone(left, controller.factory_deadzones[0]);
+            controller.calibrations[1].deadzone =
+                resolve_stick_deadzone(right, controller.factory_deadzones[1]);
+        }
+    }
+
     fn new() -> Self {
         Self {
             connected_paths: HashSet::new(),
@@ -535,6 +636,9 @@ impl ControllerPool {
             rumble_low_hz: RUMBLE_LOW_FREQ_HZ,
             rumble_high_hz: RUMBLE_HIGH_FREQ_HZ,
             ahrs_beta: 0.05,
+            use_filtered_imu: true,
+            stick_deadzone_left: 0,
+            stick_deadzone_right: 0,
             home_led_on: true,
             use_incremental_lights: true,
         }
@@ -593,12 +697,17 @@ impl ControllerPool {
         serial: Option<&str>,
         device: Box<dyn HidIo>,
         command_counter: u8,
-        calibrations: [StickCalibration; 2],
+        mut calibrations: [StickCalibration; 2],
     ) -> Option<String> {
         if self.connected_paths.contains(&path) {
             return None;
         }
         let slot = first_free_slot(&self.connected)?;
+        let factory_deadzones = [calibrations[0].deadzone, calibrations[1].deadzone];
+        calibrations[0].deadzone =
+            resolve_stick_deadzone(self.stick_deadzone_left, factory_deadzones[0]);
+        calibrations[1].deadzone =
+            resolve_stick_deadzone(self.stick_deadzone_right, factory_deadzones[1]);
         let mut mac = [0; 6];
         if let Some(serial) = serial {
             if serial.len() >= 12 {
@@ -640,6 +749,8 @@ impl ControllerPool {
             invalid_reports: 0,
             last_report_id: None,
             motion: MotionFusion::with_beta(self.ahrs_beta),
+            use_filtered_imu: self.use_filtered_imu,
+            factory_deadzones,
             imu_gyro_bias: [0.0; 3],
             imu_accel_bias: [0.0; 3],
         });
@@ -816,6 +927,16 @@ impl ControllerPool {
     }
 }
 
+fn resolve_stick_deadzone(override_value: u16, factory_value: u16) -> u16 {
+    if override_value > 0 {
+        override_value
+    } else if factory_value > 0 {
+        factory_value
+    } else {
+        FALLBACK_STICK_DEADZONE
+    }
+}
+
 fn first_free_slot(connected: &[ConnectedController]) -> Option<u8> {
     (0..4).find(|slot| {
         connected
@@ -902,6 +1023,7 @@ fn read_controller_calibrations(
             command_counter,
             STICK_CALIBRATION_USER_LEFT,
             STICK_CALIBRATION_FACTORY_LEFT,
+            STICK_DEADZONE_LEFT,
             deadline,
         ),
         read_stick_calibration(
@@ -909,9 +1031,37 @@ fn read_controller_calibrations(
             command_counter,
             STICK_CALIBRATION_USER_RIGHT,
             STICK_CALIBRATION_FACTORY_RIGHT,
+            STICK_DEADZONE_RIGHT,
             deadline,
         ),
     ]
+}
+
+/// Parse the 12-bit deadzone value from a 16-byte factory deadzone record.
+fn parse_stick_deadzone(data: &[u8]) -> Option<u16> {
+    if data.len() < 5 {
+        return None;
+    }
+    let value = ((u16::from(data[4]) << 8) & 0x0f00) | u16::from(data[3]);
+    (1..=MAX_STICK_DEADZONE).contains(&value).then_some(value)
+}
+
+fn read_stick_deadzone(
+    device: &dyn HidIo,
+    command_counter: &mut u8,
+    address: u16,
+    deadline: Instant,
+) -> u16 {
+    read_spi(
+        device,
+        command_counter,
+        address,
+        STICK_DEADZONE_READ_LEN,
+        deadline,
+    )
+    .ok()
+    .and_then(|data| parse_stick_deadzone(&data))
+    .unwrap_or(FALLBACK_STICK_DEADZONE)
 }
 
 fn read_stick_calibration(
@@ -919,8 +1069,10 @@ fn read_stick_calibration(
     command_counter: &mut u8,
     user_address: u16,
     factory_address: u16,
+    deadzone_address: u16,
     deadline: Instant,
 ) -> StickCalibration {
+    let mut calibration = StickCalibration::default();
     for address in [user_address, factory_address] {
         if remaining_until(deadline).is_none() {
             break;
@@ -934,11 +1086,13 @@ fn read_stick_calibration(
         ) else {
             continue;
         };
-        if let Some(calibration) = parse_stick_calibration(&data) {
-            return calibration;
+        if let Some(parsed) = parse_stick_calibration(&data) {
+            calibration = parsed;
+            break;
         }
     }
-    StickCalibration::default()
+    calibration.deadzone = read_stick_deadzone(device, command_counter, deadzone_address, deadline);
+    calibration
 }
 
 fn read_spi(
@@ -1432,40 +1586,52 @@ mod tests {
     fn initialize_controller_acknowledged_subcommands_complete_before_deadline() {
         let left = packed_calibration();
         let right = packed_calibration();
+        let left_deadzone = deadzone_record(200);
+        let right_deadzone = deadzone_record(260);
         let (device, probe) = FakeHid::new(vec![
             ack_reply(SUBCMD_ENABLE_IMU),
             ack_reply(SUBCMD_ENABLE_VIBRATION),
             spi_reply(STICK_CALIBRATION_USER_LEFT, &left),
+            spi_reply(STICK_DEADZONE_LEFT, &left_deadzone),
             spi_reply(STICK_CALIBRATION_USER_RIGHT, &right),
+            spi_reply(STICK_DEADZONE_RIGHT, &right_deadzone),
             ack_reply(SUBCMD_SET_INPUT_REPORT_MODE),
         ]);
         let initialized = initialize_controller(device.as_ref()).unwrap();
-        assert_eq!(initialized.command_counter, 5);
+        assert_eq!(initialized.command_counter, 7);
         assert_eq!(
             initialized.calibrations[0],
-            parse_stick_calibration(&left).unwrap()
+            StickCalibration {
+                deadzone: 200,
+                ..parse_stick_calibration(&left).unwrap()
+            }
         );
         assert_eq!(
             initialized.calibrations[1],
-            parse_stick_calibration(&right).unwrap()
+            StickCalibration {
+                deadzone: 260,
+                ..parse_stick_calibration(&right).unwrap()
+            }
         );
         let writes = probe.writes.borrow();
-        assert_eq!(writes.len(), 5);
-        assert_eq!(writes[0][1], 0);
-        assert_eq!(writes[1][1], 1);
-        assert_eq!(writes[2][1], 2);
-        assert_eq!(writes[3][1], 3);
-        assert_eq!(writes[4][1], 4);
+        assert_eq!(writes.len(), 7);
+        for (index, packet) in writes.iter().enumerate() {
+            assert_eq!(usize::from(packet[1]), index);
+        }
         assert_eq!(writes[0][10], SUBCMD_ENABLE_IMU);
         assert_eq!(writes[1][10], SUBCMD_ENABLE_VIBRATION);
         assert_eq!(writes[2][10], SUBCMD_SPI_READ);
         assert_eq!(&writes[2][11..16], &[0x12, 0x80, 0x00, 0x00, 9]);
         assert_eq!(writes[3][10], SUBCMD_SPI_READ);
-        assert_eq!(&writes[3][11..16], &[0x1d, 0x80, 0x00, 0x00, 9]);
-        assert_eq!(writes[4][10], SUBCMD_SET_INPUT_REPORT_MODE);
-        assert_eq!(writes[4][11], INPUT_MODE_FULL);
+        assert_eq!(&writes[3][11..16], &[0x86, 0x60, 0x00, 0x00, 16]);
+        assert_eq!(writes[4][10], SUBCMD_SPI_READ);
+        assert_eq!(&writes[4][11..16], &[0x1d, 0x80, 0x00, 0x00, 9]);
+        assert_eq!(writes[5][10], SUBCMD_SPI_READ);
+        assert_eq!(&writes[5][11..16], &[0x98, 0x60, 0x00, 0x00, 16]);
+        assert_eq!(writes[6][10], SUBCMD_SET_INPUT_REPORT_MODE);
+        assert_eq!(writes[6][11], INPUT_MODE_FULL);
         let timeouts = probe.read_timeouts.borrow();
-        assert_eq!(timeouts.len(), 5);
+        assert_eq!(timeouts.len(), 7);
         assert!(timeouts
             .iter()
             .all(|&ms| ms > 0 && ms <= INITIALIZE_TIMEOUT.as_millis() as i32));
@@ -1484,6 +1650,13 @@ mod tests {
         data[0..3].copy_from_slice(&packed_calibration_pair(0x7a5, 0x6b4));
         data[3..6].copy_from_slice(&packed_calibration_pair(0x812, 0x7f3));
         data[6..9].copy_from_slice(&packed_calibration_pair(0x6c8, 0x75e));
+        data
+    }
+
+    fn deadzone_record(value: u16) -> [u8; STICK_DEADZONE_READ_LEN as usize] {
+        let mut data = [0u8; STICK_DEADZONE_READ_LEN as usize];
+        data[3] = (value & 0xff) as u8;
+        data[4] = ((value >> 8) & 0x0f) as u8;
         data
     }
 
@@ -1593,24 +1766,35 @@ mod tests {
             &[0xff; STICK_CALIBRATION_LEN],
         ));
         reads.push(spi_reply(STICK_CALIBRATION_FACTORY_LEFT, &factory));
+        reads.push(spi_reply(STICK_DEADZONE_LEFT, &[0xff; 16]));
         reads.push(spi_reply(
             STICK_CALIBRATION_USER_RIGHT,
             &[0xff; STICK_CALIBRATION_LEN],
         ));
         reads.push(spi_reply(STICK_CALIBRATION_FACTORY_RIGHT, &factory));
+        reads.push(spi_reply(STICK_DEADZONE_RIGHT, &deadzone_record(300)));
         reads.push(ack_reply(SUBCMD_SET_INPUT_REPORT_MODE));
         let (device, probe) = FakeHid::new(reads);
         let initialized = initialize_controller(device.as_ref()).unwrap();
         assert_eq!(
             initialized.calibrations[0],
-            parse_stick_calibration(&factory).unwrap()
+            StickCalibration {
+                deadzone: FALLBACK_STICK_DEADZONE,
+                ..parse_stick_calibration(&factory).unwrap()
+            }
         );
         assert_eq!(
             initialized.calibrations[1],
-            parse_stick_calibration(&factory).unwrap()
+            StickCalibration {
+                deadzone: 300,
+                ..parse_stick_calibration(&factory).unwrap()
+            }
         );
-        assert_eq!(spi_write_addresses(&probe), vec![0x12, 0x3d, 0x1d, 0x46]);
-        assert_eq!(initialized.command_counter, 7);
+        assert_eq!(
+            spi_write_addresses(&probe),
+            vec![0x12, 0x3d, 0x86, 0x1d, 0x46, 0x98]
+        );
+        assert_eq!(initialized.command_counter, 9);
     }
 
     #[test]
@@ -1622,24 +1806,35 @@ mod tests {
         right_factory[6..9].copy_from_slice(&packed_calibration_pair(0x700, 0x6f0));
         let mut reads = init_acks();
         reads.push(spi_reply(STICK_CALIBRATION_USER_LEFT, &left_cal));
+        reads.push(spi_reply(STICK_DEADZONE_LEFT, &deadzone_record(180)));
         reads.push(spi_reply(
             STICK_CALIBRATION_USER_RIGHT,
             &[0xff; STICK_CALIBRATION_LEN],
         ));
         reads.push(spi_reply(STICK_CALIBRATION_FACTORY_RIGHT, &right_factory));
+        reads.push(spi_reply(STICK_DEADZONE_RIGHT, &deadzone_record(240)));
         reads.push(ack_reply(SUBCMD_SET_INPUT_REPORT_MODE));
         let (device, probe) = FakeHid::new(reads);
         let initialized = initialize_controller(device.as_ref()).unwrap();
         assert_eq!(
             initialized.calibrations[0],
-            parse_stick_calibration(&left_cal).unwrap()
+            StickCalibration {
+                deadzone: 180,
+                ..parse_stick_calibration(&left_cal).unwrap()
+            }
         );
         assert_eq!(
             initialized.calibrations[1],
-            parse_stick_calibration(&right_factory).unwrap()
+            StickCalibration {
+                deadzone: 240,
+                ..parse_stick_calibration(&right_factory).unwrap()
+            }
         );
-        assert_eq!(spi_write_addresses(&probe), vec![0x12, 0x1d, 0x46]);
-        assert_eq!(initialized.command_counter, 6);
+        assert_eq!(
+            spi_write_addresses(&probe),
+            vec![0x12, 0x86, 0x1d, 0x46, 0x98]
+        );
+        assert_eq!(initialized.command_counter, 8);
     }
 
     #[test]
@@ -1648,30 +1843,52 @@ mod tests {
         let mut reads = init_acks();
         reads.push(Err(disconnect_error()));
         reads.push(spi_reply(STICK_CALIBRATION_FACTORY_LEFT, &factory));
+        reads.push(spi_reply(STICK_DEADZONE_LEFT, &deadzone_record(220)));
         reads.push(Err(disconnect_error()));
         reads.push(spi_reply(STICK_CALIBRATION_FACTORY_RIGHT, &factory));
+        reads.push(spi_reply(STICK_DEADZONE_RIGHT, &deadzone_record(280)));
         reads.push(ack_reply(SUBCMD_SET_INPUT_REPORT_MODE));
         let (device, probe) = FakeHid::new(reads);
         let initialized = initialize_controller(device.as_ref()).unwrap();
         assert_eq!(
             initialized.calibrations[0],
-            parse_stick_calibration(&factory).unwrap()
+            StickCalibration {
+                deadzone: 220,
+                ..parse_stick_calibration(&factory).unwrap()
+            }
         );
         assert_eq!(
             initialized.calibrations[1],
-            parse_stick_calibration(&factory).unwrap()
+            StickCalibration {
+                deadzone: 280,
+                ..parse_stick_calibration(&factory).unwrap()
+            }
         );
-        assert_eq!(spi_write_addresses(&probe), vec![0x12, 0x3d, 0x1d, 0x46]);
+        assert_eq!(
+            spi_write_addresses(&probe),
+            vec![0x12, 0x3d, 0x86, 0x1d, 0x46, 0x98]
+        );
 
         let mut reads = init_acks();
-        for _ in 0..4 {
+        // Two failed calibration reads plus one failed deadzone read per stick.
+        for _ in 0..6 {
             reads.push(Err(disconnect_error()));
         }
         reads.push(ack_reply(SUBCMD_SET_INPUT_REPORT_MODE));
         let (device, probe) = FakeHid::new(reads);
         let initialized = initialize_controller(device.as_ref()).unwrap();
-        assert_eq!(initialized.calibrations, [StickCalibration::default(); 2]);
-        assert_eq!(spi_write_addresses(&probe), vec![0x12, 0x3d, 0x1d, 0x46]);
+        assert_eq!(
+            initialized.calibrations,
+            [StickCalibration {
+                deadzone: FALLBACK_STICK_DEADZONE,
+                ..StickCalibration::default()
+            }; 2]
+        );
+        assert_eq!(
+            spi_write_addresses(&probe),
+            vec![0x12, 0x3d, 0x86, 0x1d, 0x46, 0x98]
+        );
+        assert_eq!(initialized.command_counter, 9);
     }
 
     #[test]
@@ -1683,12 +1900,14 @@ mod tests {
             center_y: 2000,
             min_x: 800,
             min_y: 1600,
+            deadzone: 0,
         };
         let mut report = vec![0u8; 49];
         report[0] = REPORT_ID_STANDARD_FULL;
         report[2] = 0x80;
         report[6..9].copy_from_slice(&packed_calibration_pair(2500, 1200));
-        let (device, _) = FakeHid::new(vec![Ok(report)]);
+        let second = Ok(report.clone());
+        let (device, _) = FakeHid::new(vec![Ok(report), second]);
         let mut pool = ControllerPool::new();
         assert!(pool
             .attach(
@@ -1701,8 +1920,40 @@ mod tests {
             .is_some());
         assert!(pool.poll(Duration::from_millis(1)).is_empty());
         let controllers = pool.controllers();
-        assert!((controllers[0].state.sticks[0][0] - 0.75).abs() < 0.001);
-        assert!((controllers[0].state.sticks[0][1] - 0.25).abs() < 0.001);
+        let expected = StickCalibration {
+            deadzone: FALLBACK_STICK_DEADZONE,
+            ..left
+        }
+        .normalize_stick(2500, 1200);
+        assert!((controllers[0].state.sticks[0][0] - expected[0]).abs() < 0.001);
+        assert!((controllers[0].state.sticks[0][1] - expected[1]).abs() < 0.001);
+        assert!((expected[0] - 0.7317).abs() < 1e-3);
+        assert!((expected[1] - 0.2683).abs() < 1e-3);
+
+        // A configured override updates already-connected controllers at once:
+        // the same raw report now uses the smaller 100-count deadzone.
+        pool.set_stick_deadzones(100, 0);
+        assert!(pool.poll(Duration::from_millis(1)).is_empty());
+        let controllers = pool.controllers();
+        let overridden = StickCalibration {
+            deadzone: 100,
+            ..left
+        }
+        .normalize_stick(2500, 1200);
+        assert!((controllers[0].state.sticks[0][0] - overridden[0]).abs() < 0.001);
+        assert!((controllers[0].state.sticks[0][1] - overridden[1]).abs() < 0.001);
+        assert!(overridden[0] > expected[0]);
+    }
+
+    #[test]
+    fn parses_deadzone_record_and_rejects_invalid_values() {
+        assert_eq!(parse_stick_deadzone(&deadzone_record(200)), Some(200));
+        assert_eq!(parse_stick_deadzone(&deadzone_record(1000)), Some(1000));
+        assert_eq!(parse_stick_deadzone(&deadzone_record(0)), None);
+        assert_eq!(parse_stick_deadzone(&deadzone_record(1001)), None);
+        assert_eq!(parse_stick_deadzone(&deadzone_record(4095)), None);
+        assert_eq!(parse_stick_deadzone(&[0u8; 4]), None);
+        assert_eq!(parse_stick_deadzone(&[0xff; 16]), None);
     }
 
     #[test]
@@ -1829,21 +2080,38 @@ mod tests {
                 imu_full_report(6, 4000),
             ],
         );
+        // Each report integrates all three IMU samples, so the first report
+        // already produces a unit orientation rotated around Z.
         pool.poll(Duration::from_millis(1));
-        assert_eq!(
-            pool.controllers()[0].state.orientation,
-            [1.0, 0.0, 0.0, 0.0],
-            "first sample only seeds timing"
-        );
+        let first = pool.controllers()[0].state.orientation;
+        assert_ne!(first, [1.0, 0.0, 0.0, 0.0]);
+        assert!((orientation_norm(first) - 1.0).abs() < 1e-4);
         pool.poll(Duration::from_millis(1));
         let orientation = pool.controllers()[0].state.orientation;
-        assert_ne!(orientation, [1.0, 0.0, 0.0, 0.0]);
+        assert_ne!(orientation, first);
         assert!((orientation_norm(orientation) - 1.0).abs() < 1e-4);
         pool.poll(Duration::from_millis(1));
         let next = pool.controllers()[0].state.orientation;
         assert_ne!(next, orientation);
         assert!((orientation_norm(next) - 1.0).abs() < 1e-4);
         assert_eq!(pool.controllers()[0].state.motion_timestamp_us, 30_000);
+    }
+
+    #[test]
+    fn raw_mode_skips_orientation_fusion_but_keeps_averaged_gyro() {
+        let mut pool = ControllerPool::new();
+        pool.use_filtered_imu = false;
+        let _probe = attach_fake(
+            &mut pool,
+            b"raw-mode".to_vec(),
+            vec![imu_full_report(0, 4000), imu_full_report(3, 4000)],
+        );
+        pool.poll(Duration::from_millis(1));
+        pool.poll(Duration::from_millis(1));
+        let state = &pool.controllers()[0].state;
+        assert_eq!(state.orientation, [1.0, 0.0, 0.0, 0.0]);
+        assert!(state.gyro[2] > 0.0);
+        assert_eq!(state.motion_timestamp_us, 15_000);
     }
 
     #[test]

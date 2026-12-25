@@ -14,6 +14,7 @@
 //! - `low_freq_rumble`、`high_freq_rumble`：HD 震动低/高频（Hz，原版 `LowFreqRumble`/`HighFreqRumble`，
 //!   默认 40/120）。
 //! - `swap_ab`、`swap_xy`：交换虚拟 Xbox 手柄的 A/B、X/Y（原版 `SwapAB`/`SwapXY`，默认 false）。
+//! - `enable_gyro`：体感总开关（默认 true；关闭后不输出体感鼠标或体感摇杆）。
 //! - `gyro_output_mode`：体感输出模式（原版 `GyroToJoyOrMouse`，默认
 //!   `joy_right` 右摇杆）：`none`（关闭）、`mouse`（系统鼠标）、`joy_left`（左摇杆）、
 //!   `joy_right`（右摇杆）；旧键 `enable_gyro_mouse=true/false` 仍兼容（分别映射
@@ -26,7 +27,16 @@
 //!   false 时直接使用原始角速度）。
 //! - `gyro_stick_sensitivity_x`、`gyro_stick_sensitivity_y`、`gyro_stick_reduction`：
 //!   体感摇杆灵敏度与物理摇杆缩减系数（原版 `GyroStickSensitivityX/Y`、
-//!   `GyroStickReduction`，默认 40.0/10.0/1.5；灵敏度允许负值反转方向）。
+//!   `GyroStickReduction`，默认 40.0/10.0/1.5；灵敏度允许负值反转方向；
+//!   原始与融合模式统一按弧度计算，灵敏度单位为摇杆偏移量/弧度）。
+//! - `stick_deadzone_left`、`stick_deadzone_right`：物理摇杆径向死区覆盖值
+//!   （原始 12 位坐标，`0` 表示自动使用手柄出厂死区，缺省回退 200；最大
+//!   [`MAX_STICK_DEADZONE`]）。死区只作用于物理摇杆，不削减体感偏移。
+//! - `auto_imu_bias`：静止时自动学习并慢速补偿 IMU 偏置（默认 true）。连接后的
+//!   首次静止窗口约 1.2 秒，快速吸收初始残差；之后仅在连续静止约 3 秒后以
+//!   EMA 缓慢修正漂移。加速度计偏置仅在手柄平放时更新；手动「自动校准」仍可用，
+//!   会重新建立手动基准并清空自动补偿。自动补偿按手柄 MAC 保存到
+//!   `imu-auto-calibration.csv`。
 //! - `ahrs_beta`：Madgwick AHRS 的 beta 参数（原版 `AHRS_beta`，默认 0.05，范围
 //!   [`MIN_AHRS_BETA`]..=[`MAX_AHRS_BETA`]）。
 //! - `hide_physical_controller`：连接手柄后是否通过 HidHide 自动屏蔽实体手柄，
@@ -43,8 +53,9 @@
 //!   `mse_<0..=5>` 表示 WindowsInput 鼠标按钮；`joy_<u8目标位索引>`（`0..=31`）表示虚拟
 //!   手柄按钮位。键码按原始数值保存，不做旧版 KeyCode 到 Win32 VK 的转换。
 //! - `reset_mouse`、`active_gyro`：体感鼠标重新居中与体感激活触发（原版动态设置
-//!   `reset_mouse`/`active_gyro`，格式同 [`MappingConfig`]）。`reset_mouse` 默认
-//!   `joy_10`（左摇杆按下），`active_gyro` 默认 `0`（始终激活体感）。
+//!   `reset_mouse`/`active_gyro`，格式同 [`MappingConfig`]）。默认均为 `0`（未配置）；
+//!   `reset_mouse` 未配置表示关闭重新居中，`active_gyro` 未配置表示始终激活体感（仍受
+//!   `enable_gyro` 总开关控制）。
 //!
 //! 解析容错规则：忽略行首/行尾空白、UTF-8 BOM、空行、`#` 行注释与行内 `#` 注释、
 //! 未知键以及不含 `=` 的行；缺失的键使用默认值；重复键以最后一个合法值为准。
@@ -169,6 +180,18 @@ pub const MAX_GYRO_STICK_SENSITIVITY: f32 = 1000.0;
 pub const MIN_GYRO_STICK_REDUCTION: f32 = 0.1;
 /// 允许的最大体感摇杆缩减系数。
 pub const MAX_GYRO_STICK_REDUCTION: f32 = 10.0;
+/// 默认的原始模式体感摇杆 EMA 平滑百分比（0 表示关闭）。
+pub const DEFAULT_GYRO_STICK_SMOOTHING: u8 = 0;
+/// 允许的最大原始模式体感摇杆 EMA 平滑百分比。
+pub const MAX_GYRO_STICK_SMOOTHING: u8 = 95;
+/// 默认是否按住激活体感（原版 `GyroHoldToggle=true` 为按住，false 为切换）。
+pub const DEFAULT_GYRO_HOLD_TOGGLE: bool = true;
+/// 默认物理摇杆死区覆盖值（`0` 表示自动：优先使用手柄出厂死区，失败回退 200）。
+pub const DEFAULT_STICK_DEADZONE: u16 = 0;
+/// 默认是否启用静止 IMU 偏置自动补偿。
+pub const DEFAULT_AUTO_IMU_BIAS: bool = true;
+/// 允许的最大物理摇杆径向死区（原始 12 位坐标）。
+pub const MAX_STICK_DEADZONE: u16 = 1000;
 /// 允许的最小体感鼠标灵敏度（像素/弧度）。
 pub const MIN_GYRO_MOUSE_SENSITIVITY: u16 = 50;
 /// 允许的最大体感鼠标灵敏度（像素/弧度）。
@@ -357,6 +380,8 @@ pub struct Config {
     pub passive_scan: bool,
     /// Whether the main dashboard should start hidden in the notification area.
     pub start_in_tray: bool,
+    /// 是否启用体感输出（总开关，默认 true；关闭后不输出体感鼠标或体感摇杆）。
+    pub enable_gyro: bool,
     /// 体感输出模式（原版 `GyroToJoyOrMouse`，默认右摇杆）。
     pub gyro_output_mode: GyroOutputMode,
     /// 体感鼠标 X 灵敏度（像素/弧度），默认
@@ -373,8 +398,16 @@ pub struct Config {
     pub gyro_stick_sensitivity_y: f32,
     /// 体感摇杆物理范围缩减系数（原版 `GyroStickReduction`，默认 1.5）。
     pub gyro_stick_reduction: f32,
+    /// 原始 IMU 模式的摇杆轻度 EMA 平滑百分比（0 关闭，最大 95；融合模式不使用）。
+    pub gyro_stick_smoothing: u8,
+    /// 左摇杆物理径向死区覆盖值（原始 12 位坐标；0 表示自动使用出厂值）。
+    pub stick_deadzone_left: u16,
+    /// 右摇杆物理径向死区覆盖值（原始 12 位坐标；0 表示自动使用出厂值）。
+    pub stick_deadzone_right: u16,
     /// 体感输出是否使用融合姿态（原版 `UseFilteredIMU`，默认 true）。
     pub use_filtered_imu: bool,
+    /// 是否启用静止偏置自动补偿与慢漂移自校准（默认 true）。
+    pub auto_imu_bias: bool,
     /// Madgwick AHRS beta（原版 `AHRS_beta`，默认 0.05）。
     pub ahrs_beta: f32,
     /// 是否通过 HidHide 自动屏蔽实体手柄（原版 `UseHIDG`，默认 false）。
@@ -393,10 +426,12 @@ pub struct Config {
     pub capture: MappingConfig,
     /// Home 按钮映射（配置键 `home`，默认禁用）。
     pub home: MappingConfig,
-    /// 体感鼠标重新居中触发（配置键 `reset_mouse`，默认左摇杆按下 `joy_10`）。
+    /// 体感鼠标重新居中触发（配置键 `reset_mouse`，默认未配置 `0`）。
     pub reset_mouse: MappingConfig,
-    /// 激活体感触发（配置键 `active_gyro`，默认禁用表示始终激活）。
+    /// 激活体感触发（配置键 `active_gyro`，默认未配置 `0`，表示始终激活）。
     pub active_gyro: MappingConfig,
+    /// 体感激活方式（配置键 `gyro_hold_toggle`：true 按住激活，false 按一下切换）。
+    pub gyro_hold_toggle: bool,
 }
 
 impl Default for Config {
@@ -415,13 +450,18 @@ impl Default for Config {
             swap_xy: false,
             passive_scan: true,
             start_in_tray: false,
+            enable_gyro: true,
             gyro_output_mode: GyroOutputMode::RightStick,
             gyro_mouse_sensitivity_x: DEFAULT_GYRO_MOUSE_SENSITIVITY_X,
             gyro_mouse_sensitivity_y: DEFAULT_GYRO_MOUSE_SENSITIVITY_Y,
             gyro_stick_sensitivity_x: DEFAULT_GYRO_STICK_SENSITIVITY_X,
             gyro_stick_sensitivity_y: DEFAULT_GYRO_STICK_SENSITIVITY_Y,
             gyro_stick_reduction: DEFAULT_GYRO_STICK_REDUCTION,
+            gyro_stick_smoothing: DEFAULT_GYRO_STICK_SMOOTHING,
+            stick_deadzone_left: DEFAULT_STICK_DEADZONE,
+            stick_deadzone_right: DEFAULT_STICK_DEADZONE,
             use_filtered_imu: DEFAULT_USE_FILTERED_IMU,
+            auto_imu_bias: DEFAULT_AUTO_IMU_BIAS,
             ahrs_beta: DEFAULT_AHRS_BETA,
             hide_physical_controller: DEFAULT_HIDE_PHYSICAL_CONTROLLER,
             home_led_on: DEFAULT_HOME_LED_ON,
@@ -431,8 +471,9 @@ impl Default for Config {
             home_long_power_off: DEFAULT_HOME_LONG_POWER_OFF,
             capture: MappingConfig::Disabled,
             home: MappingConfig::Disabled,
-            reset_mouse: MappingConfig::TargetButton(10),
+            reset_mouse: MappingConfig::Disabled,
             active_gyro: MappingConfig::Disabled,
+            gyro_hold_toggle: DEFAULT_GYRO_HOLD_TOGGLE,
         }
     }
 }
@@ -487,6 +528,24 @@ pub enum ConfigError {
     },
     /// `gyro_stick_reduction` 超出允许范围或不是有限数值。
     GyroStickReductionOutOfRange(f32),
+    /// `gyro_stick_smoothing` 不是有效的非负整数。
+    InvalidGyroStickSmoothing(String),
+    /// `gyro_stick_smoothing` 超出允许范围。
+    GyroStickSmoothingOutOfRange(u8),
+    /// 摇杆死区不是有效的非负整数。
+    InvalidStickDeadzone {
+        /// 配置键名（`stick_deadzone_left` 或 `_right`）。
+        key: &'static str,
+        /// 原始文本值。
+        value: String,
+    },
+    /// 摇杆死区超出允许范围。
+    StickDeadzoneOutOfRange {
+        /// 配置键名。
+        key: &'static str,
+        /// 越界数值。
+        value: u16,
+    },
     /// 震动频率配置不是有效的无符号整数。
     InvalidRumbleFrequency {
         /// 配置键名（`low_freq_rumble` 或 `high_freq_rumble`）。
@@ -581,6 +640,22 @@ impl fmt::Display for ConfigError {
             Self::GyroStickReductionOutOfRange(value) => write!(
                 f,
                 "gyro_stick_reduction={value} 超出允许范围 {MIN_GYRO_STICK_REDUCTION}..={MAX_GYRO_STICK_REDUCTION}"
+            ),
+            Self::InvalidGyroStickSmoothing(value) => write!(
+                f,
+                "gyro_stick_smoothing 不是有效的整数：{value:?}（应为 0..={MAX_GYRO_STICK_SMOOTHING} 之间的整数百分比）"
+            ),
+            Self::GyroStickSmoothingOutOfRange(value) => write!(
+                f,
+                "gyro_stick_smoothing={value} 超出允许范围 0..={MAX_GYRO_STICK_SMOOTHING}"
+            ),
+            Self::InvalidStickDeadzone { key, value } => write!(
+                f,
+                "{key} 不是有效的整数：{value:?}（应为 0..={MAX_STICK_DEADZONE} 之间的原始 12 位死区值，0 表示自动使用出厂死区）"
+            ),
+            Self::StickDeadzoneOutOfRange { key, value } => write!(
+                f,
+                "{key}={value} 超出允许范围 0..={MAX_STICK_DEADZONE}"
             ),
             Self::InvalidRumbleFrequency { key, value } => write!(
                 f,
@@ -716,6 +791,9 @@ impl Config {
                             value: value.to_owned(),
                         })?;
                 }
+                "enable_gyro" => {
+                    config.enable_gyro = parse_bool_option("enable_gyro", value)?;
+                }
                 "gyro_output_mode" | "gyro_to_joy_or_mouse" => {
                     config.gyro_output_mode = GyroOutputMode::parse(value)
                         .ok_or_else(|| ConfigError::InvalidEnableGyroMouse(value.to_owned()))?;
@@ -757,12 +835,29 @@ impl Config {
                 "gyro_stick_reduction" => {
                     config.gyro_stick_reduction = parse_gyro_stick_reduction(value)?;
                 }
+                "gyro_stick_smoothing" => {
+                    config.gyro_stick_smoothing = parse_gyro_stick_smoothing(value)?;
+                }
+                "stick_deadzone_left" => {
+                    config.stick_deadzone_left =
+                        parse_stick_deadzone("stick_deadzone_left", value)?;
+                }
+                "stick_deadzone_right" => {
+                    config.stick_deadzone_right =
+                        parse_stick_deadzone("stick_deadzone_right", value)?;
+                }
+                "gyro_hold_toggle" => {
+                    config.gyro_hold_toggle = parse_bool_option("gyro_hold_toggle", value)?;
+                }
                 "use_filtered_imu" => {
                     config.use_filtered_imu =
                         parse_bool(value).ok_or_else(|| ConfigError::InvalidBoolean {
                             key: "use_filtered_imu",
                             value: value.to_owned(),
                         })?;
+                }
+                "auto_imu_bias" => {
+                    config.auto_imu_bias = parse_bool_option("auto_imu_bias", value)?;
                 }
                 "ahrs_beta" => {
                     config.ahrs_beta = parse_ahrs_beta(value)?;
@@ -852,6 +947,22 @@ impl Config {
                 self.gyro_stick_reduction,
             ));
         }
+        if self.gyro_stick_smoothing > MAX_GYRO_STICK_SMOOTHING {
+            return Err(ConfigError::GyroStickSmoothingOutOfRange(
+                self.gyro_stick_smoothing,
+            ));
+        }
+        for (key, deadzone) in [
+            ("stick_deadzone_left", self.stick_deadzone_left),
+            ("stick_deadzone_right", self.stick_deadzone_right),
+        ] {
+            if deadzone > MAX_STICK_DEADZONE {
+                return Err(ConfigError::StickDeadzoneOutOfRange {
+                    key,
+                    value: deadzone,
+                });
+            }
+        }
         for (key, frequency) in [
             ("low_freq_rumble", self.low_freq_rumble),
             ("high_freq_rumble", self.high_freq_rumble),
@@ -925,19 +1036,28 @@ swap_xy={swap_xy}
 passive_scan={passive_scan}
 # 是否启动时最小化到托盘
 start_in_tray={start_in_tray}
+# 是否启用体感输出（总开关；关闭后不输出体感鼠标或体感摇杆，默认 true）
+enable_gyro={enable_gyro}
 # 体感输出模式（原版 GyroToJoyOrMouse：none/mouse/joy_left/joy_right，默认 joy_right 右摇杆）
 gyro_output_mode={gyro_mode}
 # 体感鼠标 X 灵敏度（像素/弧度，范围 {gyro_min}..={gyro_max}，默认 {gyro_default_x}）
 gyro_mouse_sensitivity_x={gyro_sensitivity_x}
 # 体感鼠标 Y 灵敏度（像素/弧度，范围 {gyro_min}..={gyro_max}，默认 {gyro_default_y}）
 gyro_mouse_sensitivity_y={gyro_sensitivity_y}
-# 体感摇杆 X/Y 灵敏度（原版 GyroStickSensitivityX/Y，默认 40.0/10.0，允许负值反转）
+# 体感摇杆 X/Y 灵敏度（摇杆偏移量/弧度，原始与融合模式统一按弧度计算；默认 40.0/10.0，允许负值反转）
 gyro_stick_sensitivity_x={gyro_stick_sensitivity_x}
 gyro_stick_sensitivity_y={gyro_stick_sensitivity_y}
 # 体感摇杆物理范围缩减系数（原版 GyroStickReduction，范围 {stick_reduction_min}..={stick_reduction_max}，默认 {stick_reduction_default}）
 gyro_stick_reduction={gyro_stick_reduction}
+# 原始 IMU 模式下摇杆体感的 EMA 平滑百分比（0=关闭，最大 95；融合姿态模式不使用）
+gyro_stick_smoothing={gyro_stick_smoothing}
+# 物理摇杆径向死区覆盖（原始 12 位坐标，范围 0..={stick_deadzone_max}；0=自动使用手柄出厂死区，缺省回退 200）
+stick_deadzone_left={stick_deadzone_left}
+stick_deadzone_right={stick_deadzone_right}
 # 体感输出是否使用融合姿态（原版 UseFilteredIMU，false 时直接使用原始角速度；默认 true）
 use_filtered_imu={use_filtered_imu}
+# 是否启用静止 IMU 偏置自动补偿（默认 true；连接后首次静止约 1.2 秒快速吸收初始残差，之后连续静止约 3 秒才慢速修正漂移；按 MAC 保存到 imu-auto-calibration.csv）
+auto_imu_bias={auto_imu_bias}
 # Madgwick AHRS beta（原版 AHRS_beta，范围 {beta_min}..={beta_max}，默认 {beta_default}）
 ahrs_beta={ahrs_beta}
 # 是否连接后自动通过 HidHide 屏蔽实体手柄，只保留虚拟 Xbox 手柄（原版 UseHIDG，默认 false；驱动由安装包内置，无需运行时 UAC）
@@ -957,10 +1077,12 @@ home_long_power_off={home_long_power_off}
 # 键码按原始数值保存，不做旧版 KeyCode 到 Win32 VK 的转换
 capture={capture}
 home={home}
-# 体感鼠标重新居中触发（格式同上；默认 joy_10 即左摇杆按下）
+# 体感鼠标重新居中触发（格式同上；默认未配置 0 表示关闭）
 reset_mouse={reset_mouse}
-# 激活体感触发（格式同上；0 表示始终激活体感）
+# 激活体感触发（格式同上；默认未配置 0 表示始终激活，仍受 enable_gyro 总开关控制）
 active_gyro={active_gyro}
+# 体感激活方式（true=按住激活，false=按一下切换；active_gyro 未配置时始终激活）
+gyro_hold_toggle={gyro_hold_toggle}
 ",
             address = self.dsu_listen_address,
             enable_dsu = self.enable_dsu,
@@ -981,6 +1103,7 @@ active_gyro={active_gyro}
             swap_xy = self.swap_xy,
             passive_scan = self.passive_scan,
             start_in_tray = self.start_in_tray,
+            enable_gyro = self.enable_gyro,
             gyro_mode = self.gyro_output_mode.serialize(),
             gyro_min = MIN_GYRO_MOUSE_SENSITIVITY,
             gyro_max = MAX_GYRO_MOUSE_SENSITIVITY,
@@ -991,10 +1114,15 @@ active_gyro={active_gyro}
             gyro_stick_sensitivity_x = self.gyro_stick_sensitivity_x,
             gyro_stick_sensitivity_y = self.gyro_stick_sensitivity_y,
             gyro_stick_reduction = self.gyro_stick_reduction,
+            gyro_stick_smoothing = self.gyro_stick_smoothing,
+            stick_deadzone_max = MAX_STICK_DEADZONE,
+            stick_deadzone_left = self.stick_deadzone_left,
+            stick_deadzone_right = self.stick_deadzone_right,
             stick_reduction_min = MIN_GYRO_STICK_REDUCTION,
             stick_reduction_max = MAX_GYRO_STICK_REDUCTION,
             stick_reduction_default = DEFAULT_GYRO_STICK_REDUCTION,
             use_filtered_imu = self.use_filtered_imu,
+            auto_imu_bias = self.auto_imu_bias,
             beta_min = MIN_AHRS_BETA,
             beta_max = MAX_AHRS_BETA,
             beta_default = DEFAULT_AHRS_BETA,
@@ -1009,6 +1137,7 @@ active_gyro={active_gyro}
             home = self.home.serialize(),
             reset_mouse = self.reset_mouse.serialize(),
             active_gyro = self.active_gyro.serialize(),
+            gyro_hold_toggle = self.gyro_hold_toggle,
         )
     }
 }
@@ -1040,6 +1169,7 @@ impl fmt::Display for Config {
         writeln!(f, "swap_xy={}", self.swap_xy)?;
         writeln!(f, "passive_scan={}", self.passive_scan)?;
         writeln!(f, "start_in_tray={}", self.start_in_tray)?;
+        writeln!(f, "enable_gyro={}", self.enable_gyro)?;
         writeln!(f, "gyro_output_mode={}", self.gyro_output_mode.serialize())?;
         writeln!(
             f,
@@ -1062,7 +1192,11 @@ impl fmt::Display for Config {
             self.gyro_stick_sensitivity_y
         )?;
         writeln!(f, "gyro_stick_reduction={}", self.gyro_stick_reduction)?;
+        writeln!(f, "gyro_stick_smoothing={}", self.gyro_stick_smoothing)?;
+        writeln!(f, "stick_deadzone_left={}", self.stick_deadzone_left)?;
+        writeln!(f, "stick_deadzone_right={}", self.stick_deadzone_right)?;
         writeln!(f, "use_filtered_imu={}", self.use_filtered_imu)?;
+        writeln!(f, "auto_imu_bias={}", self.auto_imu_bias)?;
         writeln!(f, "ahrs_beta={}", self.ahrs_beta)?;
         writeln!(
             f,
@@ -1077,7 +1211,8 @@ impl fmt::Display for Config {
         writeln!(f, "capture={}", self.capture.serialize())?;
         writeln!(f, "home={}", self.home.serialize())?;
         writeln!(f, "reset_mouse={}", self.reset_mouse.serialize())?;
-        writeln!(f, "active_gyro={}", self.active_gyro.serialize())
+        writeln!(f, "active_gyro={}", self.active_gyro.serialize())?;
+        writeln!(f, "gyro_hold_toggle={}", self.gyro_hold_toggle)
     }
 }
 
@@ -1138,6 +1273,29 @@ fn parse_gyro_stick_reduction(value: &str) -> Result<f32, ConfigError> {
         || !(MIN_GYRO_STICK_REDUCTION..=MAX_GYRO_STICK_REDUCTION).contains(&parsed)
     {
         return Err(ConfigError::GyroStickReductionOutOfRange(parsed));
+    }
+    Ok(parsed)
+}
+
+fn parse_gyro_stick_smoothing(value: &str) -> Result<u8, ConfigError> {
+    let parsed = value
+        .parse::<u8>()
+        .map_err(|_| ConfigError::InvalidGyroStickSmoothing(value.to_owned()))?;
+    if parsed > MAX_GYRO_STICK_SMOOTHING {
+        return Err(ConfigError::GyroStickSmoothingOutOfRange(parsed));
+    }
+    Ok(parsed)
+}
+
+fn parse_stick_deadzone(key: &'static str, value: &str) -> Result<u16, ConfigError> {
+    let parsed = value
+        .parse::<u16>()
+        .map_err(|_| ConfigError::InvalidStickDeadzone {
+            key,
+            value: value.to_owned(),
+        })?;
+    if parsed > MAX_STICK_DEADZONE {
+        return Err(ConfigError::StickDeadzoneOutOfRange { key, value: parsed });
     }
     Ok(parsed)
 }
@@ -1639,13 +1797,18 @@ swap_ab=false\n\
 swap_xy=false\n\
 passive_scan=false\n\
 start_in_tray=true\n\
+enable_gyro=true\n\
 gyro_output_mode=mouse\n\
 gyro_mouse_sensitivity_x=900\n\
 gyro_mouse_sensitivity_y=800\n\
 gyro_stick_sensitivity_x=40\n\
 gyro_stick_sensitivity_y=10\n\
 gyro_stick_reduction=1.5\n\
+gyro_stick_smoothing=0\n\
+stick_deadzone_left=0\n\
+stick_deadzone_right=0\n\
 use_filtered_imu=true\n\
+auto_imu_bias=true\n\
 ahrs_beta=0.05\n\
 hide_physical_controller=false\n\
 home_led_on=true\n\
@@ -1655,8 +1818,9 @@ power_off_inactivity=-1\n\
 home_long_power_off=true\n\
 capture=key_44\n\
 home=mse_1\n\
-reset_mouse=joy_10\n\
-active_gyro=0\n"
+reset_mouse=0\n\
+active_gyro=0\n\
+gyro_hold_toggle=true\n"
         );
         assert_eq!(Config::parse(&text).unwrap(), config);
         assert_eq!(text, config.to_string());
@@ -1690,9 +1854,15 @@ active_gyro=0\n"
             "swap_xy=",
             "passive_scan=",
             "start_in_tray=",
+            "enable_gyro=",
             "gyro_output_mode=",
             "gyro_mouse_sensitivity_x=",
+            "gyro_stick_smoothing=",
+            "stick_deadzone_left=",
+            "stick_deadzone_right=",
+            "gyro_hold_toggle=",
             "use_filtered_imu=",
+            "auto_imu_bias=",
             "ahrs_beta=",
             "capture=",
             "home=",
@@ -2212,10 +2382,92 @@ home_long_power_off=0
     }
 
     #[test]
+    fn gyro_stick_smoothing_and_hold_toggle_defaults_and_validation() {
+        let default = Config::default();
+        assert_eq!(default.gyro_stick_smoothing, 0);
+        assert!(default.gyro_hold_toggle);
+        let parsed = Config::parse("gyro_stick_smoothing=60\ngyro_hold_toggle=false\n").unwrap();
+        assert_eq!(parsed.gyro_stick_smoothing, 60);
+        assert!(!parsed.gyro_hold_toggle);
+        assert!(matches!(
+            Config::parse("gyro_stick_smoothing=abc").unwrap_err(),
+            ConfigError::InvalidGyroStickSmoothing(_)
+        ));
+        for bad in ["96", "255"] {
+            assert_eq!(
+                Config::parse(&format!("gyro_stick_smoothing={bad}")).unwrap_err(),
+                ConfigError::GyroStickSmoothingOutOfRange(bad.parse().unwrap())
+            );
+        }
+        assert!(matches!(
+            Config::parse("gyro_hold_toggle=maybe").unwrap_err(),
+            ConfigError::InvalidBoolean { .. }
+        ));
+    }
+
+    #[test]
+    fn stick_deadzone_overrides_default_zero_and_validate() {
+        let default = Config::default();
+        assert_eq!(default.stick_deadzone_left, 0);
+        assert_eq!(default.stick_deadzone_right, 0);
+        let parsed = Config::parse("stick_deadzone_left=0\nstick_deadzone_right=350\n").unwrap();
+        assert_eq!(parsed.stick_deadzone_left, 0);
+        assert_eq!(parsed.stick_deadzone_right, 350);
+        assert_eq!(Config::parse(&parsed.serialize()).unwrap(), parsed);
+        assert_eq!(
+            Config::parse(&parsed.serialize_documented()).unwrap(),
+            parsed
+        );
+        for key in ["stick_deadzone_left", "stick_deadzone_right"] {
+            let error = Config::parse(&format!("{key}=abc")).unwrap_err();
+            assert!(matches!(error, ConfigError::InvalidStickDeadzone { .. }));
+            assert!(error.to_string().contains(key));
+            let error = Config::parse(&format!("{key}=1001")).unwrap_err();
+            assert_eq!(
+                error,
+                ConfigError::StickDeadzoneOutOfRange { key, value: 1001 }
+            );
+        }
+        let error = Config {
+            stick_deadzone_left: 1001,
+            ..Config::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(matches!(error, ConfigError::StickDeadzoneOutOfRange { .. }));
+    }
+
+    #[test]
+    fn auto_imu_bias_defaults_true_and_parses_boolean() {
+        assert!(Config::default().auto_imu_bias);
+        assert!(!Config::parse("auto_imu_bias=false").unwrap().auto_imu_bias);
+        assert!(Config::parse("auto_imu_bias=on").unwrap().auto_imu_bias);
+        assert!(matches!(
+            Config::parse("auto_imu_bias=maybe").unwrap_err(),
+            ConfigError::InvalidBoolean {
+                key: "auto_imu_bias",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn enable_gyro_defaults_true_and_parses_boolean() {
+        assert!(Config::default().enable_gyro);
+        assert!(!Config::parse("enable_gyro=false").unwrap().enable_gyro);
+        assert!(Config::parse("enable_gyro=true").unwrap().enable_gyro);
+        assert!(matches!(
+            Config::parse("enable_gyro=maybe").unwrap_err(),
+            ConfigError::InvalidBoolean { .. }
+        ));
+    }
+
+    #[test]
     fn reset_mouse_and_active_gyro_defaults_and_parse() {
         let default = Config::default();
-        assert_eq!(default.reset_mouse, MappingConfig::TargetButton(10));
+        assert_eq!(default.reset_mouse, MappingConfig::Disabled);
         assert_eq!(default.active_gyro, MappingConfig::Disabled);
+        assert!(default.enable_gyro);
         let text = "reset_mouse=key_120\nactive_gyro=joy_13\n";
         let parsed = Config::parse(text).unwrap();
         assert_eq!(parsed.reset_mouse, MappingConfig::Key(120));

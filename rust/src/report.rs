@@ -24,6 +24,8 @@ pub struct StickCalibration {
     pub center_y: u16,
     pub min_x: u16,
     pub min_y: u16,
+    /// Radial deadzone in raw 12-bit counts (0 disables deadzone).
+    pub deadzone: u16,
 }
 
 impl StickCalibration {
@@ -36,6 +38,7 @@ impl StickCalibration {
         center_y: 2048,
         min_x: 2048,
         min_y: 2048,
+        deadzone: 0,
     };
 
     /// Whether the calibration can safely be used to scale stick travel.
@@ -43,12 +46,53 @@ impl StickCalibration {
         self.max_x > 0 && self.max_y > 0 && self.min_x > 0 && self.min_y > 0
     }
 
-    fn normalize_x(self, value: u16) -> f32 {
-        normalize_axis(value, self.max_x, self.center_x, self.min_x)
-    }
-
-    fn normalize_y(self, value: u16) -> f32 {
-        normalize_axis(value, self.max_y, self.center_y, self.min_y)
+    /// Normalize a 12-bit raw stick pair into `[0, 1]` with a scaled radial
+    /// deadzone. Inside the deadzone radius the output is snapped to the exact
+    /// center `[0.5, 0.5]`; outside it the remaining travel is rescaled so the
+    /// full deflection still reaches the edges without a step at the boundary.
+    pub fn normalize_stick(&self, x: u16, y: u16) -> [f32; 2] {
+        let dx = f32::from(x.min(4095)) - f32::from(self.center_x);
+        let dy = f32::from(y.min(4095)) - f32::from(self.center_y);
+        let raw_magnitude = (dx * dx + dy * dy).sqrt();
+        let travel_x = f32::from(if dx >= 0.0 { self.max_x } else { self.min_x });
+        let travel_y = f32::from(if dy >= 0.0 { self.max_y } else { self.min_y });
+        let sx = if travel_x > 0.0 {
+            (dx / travel_x).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let sy = if travel_y > 0.0 {
+            (dy / travel_y).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let normalized_magnitude = (sx * sx + sy * sy).sqrt();
+        if raw_magnitude <= f32::EPSILON || normalized_magnitude <= f32::EPSILON {
+            return [0.5, 0.5];
+        }
+        let deadzone = f32::from(self.deadzone);
+        if deadzone > 0.0 && raw_magnitude < deadzone {
+            return [0.5, 0.5];
+        }
+        // Convert the raw deadzone radius to a normalized radius along the
+        // current direction so asymmetric stick travel stays circular in raw
+        // coordinates while preserving the full ±1 range.
+        let normalized_deadzone = if deadzone > 0.0 {
+            (deadzone / raw_magnitude * normalized_magnitude).min(0.95)
+        } else {
+            0.0
+        };
+        let scale = if normalized_magnitude > normalized_deadzone {
+            (normalized_magnitude - normalized_deadzone)
+                / (1.0 - normalized_deadzone)
+                / normalized_magnitude
+        } else {
+            0.0
+        };
+        [
+            ((sx * scale) * 0.5 + 0.5).clamp(0.0, 1.0),
+            ((sy * scale) * 0.5 + 0.5).clamp(0.0, 1.0),
+        ]
     }
 }
 
@@ -85,6 +129,7 @@ pub fn parse_stick_calibration(data: &[u8]) -> Option<StickCalibration> {
         center_y,
         min_x,
         min_y,
+        deadzone: 0,
     };
     calibration.is_valid().then_some(calibration)
 }
@@ -157,26 +202,56 @@ pub fn parse_standard_report_with_calibrations(
     state.sticks[1] = decode_stick(&report[9..12], &calibrations[1]);
 
     if report.len() >= IMU_REPORT_MIN_LEN {
-        // The Switch report carries three 5 ms samples; publish the newest one.
-        let sample = 2;
-        let offset = 13 + sample * 12;
-        let accel_raw = [
-            read_i16(report, offset),
-            read_i16(report, offset + 2),
-            read_i16(report, offset + 4),
-        ];
-        let gyro_raw = [
-            read_i16(report, offset + 6),
-            read_i16(report, offset + 8),
-            read_i16(report, offset + 10),
-        ];
-        state.accel = accel_raw.map(|value| value as f32 * (9.80665 * 4.0 / 16384.0));
-        state.gyro =
-            gyro_raw.map(|value| value as f32 * (816.0 / 18642.0) * (std::f32::consts::PI / 180.0));
+        // The Switch report carries three 5 ms IMU samples; ControllerState
+        // keeps the newest one for compatibility with existing outputs.
+        let sample = decode_imu_sample(report, 2);
+        state.accel = sample.accel;
+        state.gyro = sample.gyro;
         state.motion_timestamp_us = report[1] as u64 * 5_000;
     }
 
     Ok(state)
+}
+
+/// One IMU sample from a 0x30 report, ordered oldest (0) to newest (2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImuSample {
+    /// Acceleration in m/s², ordered x/y/z.
+    pub accel: [f32; 3],
+    /// Angular velocity in rad/s, ordered x/y/z (raw sensor axes).
+    pub gyro: [f32; 3],
+}
+
+fn decode_imu_sample(report: &[u8], sample: usize) -> ImuSample {
+    let offset = 13 + sample * 12;
+    let accel_raw = [
+        read_i16(report, offset),
+        read_i16(report, offset + 2),
+        read_i16(report, offset + 4),
+    ];
+    let gyro_raw = [
+        read_i16(report, offset + 6),
+        read_i16(report, offset + 8),
+        read_i16(report, offset + 10),
+    ];
+    ImuSample {
+        accel: accel_raw.map(|value| value as f32 * (9.80665 * 4.0 / 16384.0)),
+        gyro: gyro_raw
+            .map(|value| value as f32 * (816.0 / 18642.0) * (std::f32::consts::PI / 180.0)),
+    }
+}
+
+/// Decode all three 5 ms IMU samples from a full 0x30 report, ordered from
+/// oldest to newest.
+pub fn parse_standard_report_imu_samples(report: &[u8]) -> Option<[ImuSample; 3]> {
+    if report.len() < IMU_REPORT_MIN_LEN || report[0] != REPORT_ID_STANDARD_FULL {
+        return None;
+    }
+    Some([
+        decode_imu_sample(report, 0),
+        decode_imu_sample(report, 1),
+        decode_imu_sample(report, 2),
+    ])
 }
 
 /// Decode either a standard full report (0x30) or the 12-byte simple HID
@@ -278,7 +353,7 @@ fn add_hat_buttons(buttons: &mut u32, hat: u8) {
 fn decode_simple_stick(bytes: &[u8], calibration: &StickCalibration) -> [f32; 2] {
     let x = u16::from_le_bytes([bytes[0], bytes[1]]) >> 4;
     let y = u16::from_le_bytes([bytes[2], bytes[3]]) >> 4;
-    [calibration.normalize_x(x), calibration.normalize_y(y)]
+    calibration.normalize_stick(x, y)
 }
 
 fn set_button(buttons: &mut u32, button: Button, pressed: bool) {
@@ -311,19 +386,7 @@ fn add_pro_buttons(buttons: &mut u32, left: u8, right: u8, shared: u8) {
 fn decode_stick(bytes: &[u8], calibration: &StickCalibration) -> [f32; 2] {
     let x = u16::from(bytes[0]) | (u16::from(bytes[1] & 0x0f) << 8);
     let y = (u16::from(bytes[1]) >> 4) | (u16::from(bytes[2]) << 4);
-    [calibration.normalize_x(x), calibration.normalize_y(y)]
-}
-
-fn normalize_axis(value: u16, max: u16, center: u16, min: u16) -> f32 {
-    let value = value.min(4095);
-    let offset = value as f32 - center as f32;
-    let travel = if offset >= 0.0 { max } else { min };
-    let normalized = if travel == 0 {
-        value as f32 / 4095.0
-    } else {
-        0.5 + 0.5 * offset / travel as f32
-    };
-    normalized.clamp(0.0, 1.0)
+    calibration.normalize_stick(x, y)
 }
 
 fn read_i16(report: &[u8], offset: usize) -> i16 {
@@ -374,6 +437,23 @@ mod tests {
         assert!((state.accel[0] - 9.80665).abs() < 0.001);
         assert!(state.gyro[0] > 0.0);
         assert_eq!(state.motion_timestamp_us, 60_000);
+    }
+
+    #[test]
+    fn decodes_all_three_imu_samples_in_order() {
+        let mut report = neutral_report();
+        for (sample, gyro_x) in [100i16, 200, 300].into_iter().enumerate() {
+            let offset = 13 + sample * 12;
+            report[offset..offset + 2].copy_from_slice(&4096i16.to_le_bytes());
+            report[offset + 6..offset + 8].copy_from_slice(&gyro_x.to_le_bytes());
+        }
+        let samples = parse_standard_report_imu_samples(&report).unwrap();
+        assert!((samples[0].accel[0] - 9.80665).abs() < 0.001);
+        assert!((samples[1].accel[0] - 9.80665).abs() < 0.001);
+        assert!((samples[2].accel[0] - 9.80665).abs() < 0.001);
+        assert!(samples[0].gyro[0] < samples[1].gyro[0]);
+        assert!(samples[1].gyro[0] < samples[2].gyro[0]);
+        assert_eq!(parse_standard_report_imu_samples(&[0u8; 4]), None);
     }
 
     #[test]
@@ -506,6 +586,7 @@ mod tests {
             center_y: 2000,
             min_x: 1400,
             min_y: 1700,
+            deadzone: 0,
         };
         let right = StickCalibration {
             max_x: 1700,
@@ -514,6 +595,7 @@ mod tests {
             center_y: 2100,
             min_x: 1600,
             min_y: 1500,
+            deadzone: 0,
         };
         let calibrations = [left, right];
         let mut report = neutral_report();
@@ -541,6 +623,7 @@ mod tests {
             center_y: 2000,
             min_x: 1600,
             min_y: 1600,
+            deadzone: 0,
         };
         let calibrations = [left, StickCalibration::DEFAULT];
         let mut report = [0u8; SIMPLE_REPORT_LEN];
@@ -553,5 +636,25 @@ mod tests {
         let state = parse_report_with_calibrations(&report, &calibrations).unwrap();
         assert!((state.sticks[0][0] - 0.625).abs() < 0.001);
         assert!((state.sticks[0][1] - 0.25).abs() < 0.001);
+    }
+
+    #[test]
+    fn radial_deadzone_snaps_to_center_and_rescales_travel() {
+        let calibration = StickCalibration {
+            max_x: 1000,
+            max_y: 1000,
+            center_x: 2000,
+            center_y: 2000,
+            min_x: 1000,
+            min_y: 1000,
+            deadzone: 200,
+        };
+        assert_eq!(calibration.normalize_stick(2000, 2000), [0.5, 0.5]);
+        assert_eq!(calibration.normalize_stick(2150, 2000), [0.5, 0.5]);
+        assert_eq!(calibration.normalize_stick(2200, 2000), [0.5, 0.5]);
+        assert_eq!(calibration.normalize_stick(3000, 2000), [1.0, 0.5]);
+        let scaled = calibration.normalize_stick(2500, 2000);
+        assert!((scaled[0] - 0.6875).abs() < 1e-3, "scaled {scaled:?}");
+        assert!((scaled[1] - 0.5).abs() < 1e-6);
     }
 }

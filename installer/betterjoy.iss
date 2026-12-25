@@ -8,7 +8,7 @@
 [Setup]
 AppId={{D8D5E351-2044-4BC8-B08E-691203C8549A}
 AppName=BetterJoyR
-AppVersion=0.2.0
+AppVersion=0.3.0
 AppPublisher=BetterJoyR
 DefaultDirName={autopf}\BetterJoyR
 DefaultGroupName=BetterJoyR

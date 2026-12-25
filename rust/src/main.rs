@@ -6,6 +6,32 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
+struct SlotAutoBias {
+    mac: [u8; 6],
+    tracker: AutoBiasTracker,
+}
+
+type ImuBias = ([f32; 3], [f32; 3]);
+
+const ZERO_IMU_BIAS: ImuBias = ([0.0; 3], [0.0; 3]);
+
+fn add_bias_axis(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|axis| left[axis] + right[axis])
+}
+
+/// Total applied IMU bias = manual calibration + automatic drift correction
+/// (when automatic compensation is enabled).
+fn combined_imu_bias(manual: ImuBias, auto: ImuBias, auto_enabled: bool) -> ImuBias {
+    if auto_enabled {
+        (
+            add_bias_axis(manual.0, auto.0),
+            add_bias_axis(manual.1, auto.1),
+        )
+    } else {
+        manual
+    }
+}
+
 struct CalibrationSession {
     mac: [u8; 6],
     started: Instant,
@@ -87,6 +113,7 @@ fn save_imu_calibrations(
     std::fs::write(path, text)
 }
 
+use betterjoy::auto_bias::{AutoBiasTracker, GRAVITY_MPS2};
 use betterjoy::config::{Config, GyroOutputMode, MappingConfig};
 use betterjoy::controller::ControllerInfo;
 use betterjoy::dsu::{self, Subscription};
@@ -238,6 +265,8 @@ fn run_runtime(
         .subsec_nanos();
     let mut manager = ControllerManager::new()
         .map_err(|error| std::io::Error::other(format!("HID 初始化失败：{error}")))?;
+    manager.set_use_filtered_imu(config.use_filtered_imu);
+    manager.set_stick_deadzones(config.stick_deadzone_left, config.stick_deadzone_right);
     manager.set_rumble_frequency(config.low_freq_rumble, config.high_freq_rumble);
     manager.set_ahrs_beta(config.ahrs_beta);
     manager.set_led_options(config.home_led_on, config.use_incremental_lights);
@@ -265,6 +294,7 @@ fn run_runtime(
     xbox_output.set_button_swaps(config.swap_ab, config.swap_xy);
     let mut gyro_mouse = GyroMouse::default();
     let mut gyro_stick = GyroStick::default();
+    let mut gyro_activation = GyroActivation::default();
     let mut gyro_mouse_options = betterjoy::mouse::GyroMouseOptions {
         sensitivity_x: config.gyro_mouse_sensitivity_x,
         sensitivity_y: config.gyro_mouse_sensitivity_y,
@@ -274,6 +304,7 @@ fn run_runtime(
         sensitivity_x: config.gyro_stick_sensitivity_x,
         sensitivity_y: config.gyro_stick_sensitivity_y,
         reduction: config.gyro_stick_reduction,
+        smoothing: config.gyro_stick_smoothing,
     };
     let mut keymaps: HashMap<u8, Keymap> = HashMap::new();
     let mut pending_key_events: VecDeque<KeymapEvent> = VecDeque::new();
@@ -291,6 +322,11 @@ fn run_runtime(
     let mut last_dsu_push = Instant::now() - Duration::from_millis(5);
     let calibration_path = config_path.with_file_name("imu-calibration.csv");
     let mut imu_calibrations = load_imu_calibrations(&calibration_path);
+    let auto_calibration_path = config_path.with_file_name("imu-auto-calibration.csv");
+    let mut auto_imu_bias = load_imu_calibrations(&auto_calibration_path);
+    let mut auto_bias_trackers: HashMap<u8, SlotAutoBias> = HashMap::new();
+    let mut auto_bias_dirty = false;
+    let mut last_auto_bias_save = Instant::now();
     let mut calibration_session: Option<CalibrationSession> = None;
     loop {
         #[cfg(windows)]
@@ -328,6 +364,9 @@ fn run_runtime(
                                 .unwrap()
                                 .send(UiUpdate::Log(text.to_owned()));
                         } else {
+                            // Pause automatic learning while the manual
+                            // calibration takes its stationary sample.
+                            auto_bias_trackers.clear();
                             calibration_session =
                                 Some(CalibrationSession::new(connected[0].mac, Instant::now()));
                             let _ = ui_updates.as_ref().unwrap().send(UiUpdate::Log(
@@ -335,7 +374,36 @@ fn run_runtime(
                             ));
                         }
                     }
+                    UiCommand::ResetAutoBias => {
+                        auto_imu_bias.clear();
+                        auto_bias_trackers.clear();
+                        auto_bias_dirty = false;
+                        last_auto_bias_save = Instant::now();
+                        let save_result =
+                            save_imu_calibrations(&auto_calibration_path, &auto_imu_bias);
+                        let pads = manager.controllers();
+                        for pad in pads.iter().filter(|pad| pad.state.connected) {
+                            let manual = imu_calibrations
+                                .get(&mac_key(pad.mac))
+                                .copied()
+                                .unwrap_or(ZERO_IMU_BIAS);
+                            let _ = manager.update_imu_bias(pad.mac, manual.0, manual.1);
+                        }
+                        let text = match save_result {
+                            Ok(()) => "已清除所有手柄的自动偏置补偿；手动校准保持不变。".to_owned(),
+                            Err(error) => format!("自动偏置补偿已清除，但保存文件失败：{error}"),
+                        };
+                        eprintln!("{text}");
+                        if let Some(updates) = &ui_updates {
+                            let _ = updates.send(UiUpdate::Log(text));
+                        }
+                    }
                     UiCommand::ApplyConfig(updated) => {
+                        if auto_bias_dirty {
+                            let _ = save_imu_calibrations(&auto_calibration_path, &auto_imu_bias);
+                            auto_bias_dirty = false;
+                            last_auto_bias_save = Instant::now();
+                        }
                         if updated.dsu_listen_address != config.dsu_listen_address
                             || updated.enable_dsu != config.enable_dsu
                         {
@@ -373,7 +441,13 @@ fn run_runtime(
                             sensitivity_x: config.gyro_stick_sensitivity_x,
                             sensitivity_y: config.gyro_stick_sensitivity_y,
                             reduction: config.gyro_stick_reduction,
+                            smoothing: config.gyro_stick_smoothing,
                         };
+                        manager.set_use_filtered_imu(config.use_filtered_imu);
+                        manager.set_stick_deadzones(
+                            config.stick_deadzone_left,
+                            config.stick_deadzone_right,
+                        );
                         manager
                             .set_rumble_frequency(config.low_freq_rumble, config.high_freq_rumble);
                         manager.set_ahrs_beta(config.ahrs_beta);
@@ -390,6 +464,9 @@ fn run_runtime(
                         }
                         gyro_mouse.reset();
                         gyro_stick.reset();
+                        gyro_activation.reset();
+                        auto_bias_trackers.clear();
+                        reset_mouse_was_down = false;
                         if let Some(updates) = &ui_updates {
                             let _ =
                                 updates.send(UiUpdate::Log(format!("配置已热应用。{guardian}")));
@@ -401,11 +478,18 @@ fn run_runtime(
                         reset_mouse,
                         active_gyro,
                     } => {
+                        let mappings_changed =
+                            config.active_gyro != active_gyro || config.reset_mouse != reset_mouse;
                         config.capture = capture;
                         config.home = home;
                         config.reset_mouse = reset_mouse;
                         config.active_gyro = active_gyro;
                         reset_mouse_was_down = false;
+                        if mappings_changed {
+                            gyro_mouse.reset();
+                            gyro_stick.reset();
+                            gyro_activation.reset();
+                        }
                         if let Some(updates) = &ui_updates {
                             let _ = updates.send(UiUpdate::Log("按键映射已更新。".to_owned()));
                         }
@@ -441,6 +525,18 @@ fn run_runtime(
         // and makes the mouse freeze periodically when no controller is
         // connected. New controllers are discovered on demand through the
         // window's device-arrival notifications and the "添加手柄" button.
+        // Apply the current total IMU bias (manual + enabled automatic
+        // correction) before polling so this loop's report already uses the
+        // latest bias. The smooth update keeps any fused orientation intact;
+        // manual calibration resets it explicitly.
+        let biased = manager.controllers();
+        for pad in biased.iter().filter(|pad| pad.state.connected) {
+            let key = mac_key(pad.mac);
+            let manual = imu_calibrations.get(&key).copied().unwrap_or(ZERO_IMU_BIAS);
+            let auto = auto_imu_bias.get(&key).copied().unwrap_or(ZERO_IMU_BIAS);
+            let (gyro, accel) = combined_imu_bias(manual, auto, config.auto_imu_bias);
+            let _ = manager.update_imu_bias(pad.mac, gyro, accel);
+        }
         for message in manager.poll(Duration::from_millis(1)) {
             eprintln!("{message}");
             if let Some(updates) = &ui_updates {
@@ -449,12 +545,6 @@ fn run_runtime(
         }
         let mut controllers = manager.controllers();
         let now = Instant::now();
-        for pad in controllers.iter().filter(|pad| pad.state.connected) {
-            let key = mac_key(pad.mac);
-            if let Some((gyro, accel)) = imu_calibrations.get(&key).copied() {
-                let _ = manager.set_imu_bias(pad.mac, gyro, accel);
-            }
-        }
         if let Some(session) = calibration_session.as_mut() {
             let pad = controllers
                 .iter()
@@ -481,19 +571,26 @@ fn run_runtime(
                             calibration_session = None;
                             continue;
                         }
-                        let previous = imu_calibrations
-                            .get(&key)
-                            .copied()
-                            .unwrap_or(([0.0; 3], [0.0; 3]));
+                        let manual_prev =
+                            imu_calibrations.get(&key).copied().unwrap_or(ZERO_IMU_BIAS);
+                        let auto_prev = auto_imu_bias.get(&key).copied().unwrap_or(ZERO_IMU_BIAS);
+                        let applied =
+                            combined_imu_bias(manual_prev, auto_prev, config.auto_imu_bias);
                         let gyro = std::array::from_fn(|axis| {
-                            previous.0[axis] + median(&mut session.gyro[axis])
+                            applied.0[axis] + median(&mut session.gyro[axis])
                         });
                         let mut accel = std::array::from_fn(|axis| {
-                            previous.1[axis] + median(&mut session.accel[axis])
+                            applied.1[axis] + median(&mut session.accel[axis])
                         });
-                        accel[2] -= 9.80665;
+                        accel[2] -= GRAVITY_MPS2;
                         let mac = session.mac;
                         imu_calibrations.insert(key.clone(), (gyro, accel));
+                        // Manual calibration establishes a fresh authoritative
+                        // baseline; clear automatic drift correction for this pad.
+                        auto_imu_bias.remove(&key);
+                        auto_bias_dirty = false;
+                        last_auto_bias_save = Instant::now();
+                        auto_bias_trackers.clear();
                         let _ = manager.set_imu_bias(mac, gyro, accel);
                         if let Err(error) =
                             save_imu_calibrations(&calibration_path, &imu_calibrations)
@@ -504,9 +601,19 @@ fn run_runtime(
                                 )));
                             }
                         }
+                        if let Err(error) =
+                            save_imu_calibrations(&auto_calibration_path, &auto_imu_bias)
+                        {
+                            if let Some(updates) = &ui_updates {
+                                let _ = updates.send(UiUpdate::Log(format!(
+                                    "自动补偿记录清除后保存失败：{error}"
+                                )));
+                            }
+                        }
                         if let Some(updates) = &ui_updates {
                             let _ = updates.send(UiUpdate::Log(
-                                "体感校准完成，已按手柄地址保存并立即生效。".to_owned(),
+                                "体感校准完成，已按手柄地址保存并立即生效；该手柄的自动偏置补偿已重置。"
+                                    .to_owned(),
                             ));
                         }
                         calibration_session = None;
@@ -518,6 +625,102 @@ fn run_runtime(
                     let _ = updates.send(UiUpdate::Log("校准中断：手柄已断开。".to_owned()));
                 }
             }
+        }
+        if config.auto_imu_bias && calibration_session.is_none() {
+            for pad in controllers.iter().filter(|pad| pad.state.connected) {
+                let entry = auto_bias_trackers
+                    .entry(pad.slot)
+                    .or_insert_with(|| SlotAutoBias {
+                        mac: pad.mac,
+                        tracker: AutoBiasTracker::new(),
+                    });
+                if entry.mac != pad.mac {
+                    entry.mac = pad.mac;
+                    entry.tracker.reset();
+                }
+                let Some(update) = entry.tracker.observe(&pad.state, now) else {
+                    continue;
+                };
+                let key = mac_key(pad.mac);
+                let auto = auto_imu_bias.entry(key.clone()).or_insert(ZERO_IMU_BIAS);
+                auto.0 = add_bias_axis(auto.0, update.gyro_delta);
+                if let Some(delta) = update.accel_delta {
+                    auto.1 = add_bias_axis(auto.1, delta);
+                }
+                let auto_total = *auto;
+                let manual = imu_calibrations.get(&key).copied().unwrap_or(ZERO_IMU_BIAS);
+                let (gyro, accel) = combined_imu_bias(manual, auto_total, true);
+                if update.initial {
+                    // The startup acquisition removes the integrated initial
+                    // bias error by starting the orientation filter fresh;
+                    // later drift corrections must not reset DSU attitude.
+                    let _ = manager.set_imu_bias(pad.mac, gyro, accel);
+                } else {
+                    let _ = manager.update_imu_bias(pad.mac, gyro, accel);
+                }
+                auto_bias_dirty = true;
+                if update.initial {
+                    let message = format!(
+                        "自动偏置补偿：slot={} 已完成初始校准，陀螺残差=({:.4},{:.4},{:.4})，累计自动偏置=({:.4},{:.4},{:.4} | {:.4},{:.4},{:.4})",
+                        pad.slot,
+                        update.gyro_delta[0],
+                        update.gyro_delta[1],
+                        update.gyro_delta[2],
+                        auto_total.0[0],
+                        auto_total.0[1],
+                        auto_total.0[2],
+                        auto_total.1[0],
+                        auto_total.1[1],
+                        auto_total.1[2],
+                    );
+                    eprintln!("{message}");
+                    if let Some(updates) = &ui_updates {
+                        let _ = updates.send(UiUpdate::Log(message));
+                    }
+                    match save_imu_calibrations(&auto_calibration_path, &auto_imu_bias) {
+                        Ok(()) => {
+                            auto_bias_dirty = false;
+                            last_auto_bias_save = now;
+                        }
+                        Err(error) => {
+                            let message = format!("自动偏置补偿已生效，但保存失败：{error}");
+                            eprintln!("{message}");
+                            if let Some(updates) = &ui_updates {
+                                let _ = updates.send(UiUpdate::Log(message));
+                            }
+                        }
+                    }
+                } else if update.is_significant() {
+                    let message = format!(
+                        "自动偏置补偿：slot={} 慢速更新漂移，累计自动偏置=({:.4},{:.4},{:.4} | {:.4},{:.4},{:.4})",
+                        pad.slot,
+                        auto_total.0[0],
+                        auto_total.0[1],
+                        auto_total.0[2],
+                        auto_total.1[0],
+                        auto_total.1[1],
+                        auto_total.1[2],
+                    );
+                    eprintln!("{message}");
+                    if let Some(updates) = &ui_updates {
+                        let _ = updates.send(UiUpdate::Log(message));
+                    }
+                }
+            }
+        } else {
+            auto_bias_trackers.clear();
+        }
+        auto_bias_trackers.retain(|slot, entry| {
+            controllers
+                .iter()
+                .any(|pad| pad.state.connected && pad.slot == *slot && pad.mac == entry.mac)
+        });
+        if auto_bias_dirty && last_auto_bias_save.elapsed() >= Duration::from_secs(10) {
+            if let Err(error) = save_imu_calibrations(&auto_calibration_path, &auto_imu_bias) {
+                eprintln!("保存自动偏置补偿失败：{error}");
+            }
+            auto_bias_dirty = false;
+            last_auto_bias_save = Instant::now();
         }
         for controller in controllers.iter().filter(|pad| pad.state.connected) {
             let slot = controller.slot;
@@ -568,10 +771,7 @@ fn run_runtime(
             keyinput::recenter_cursor();
         }
         reset_mouse_was_down = reset_down;
-        let gyro_active = match config.active_gyro {
-            MappingConfig::Disabled => true,
-            mapping => mapping_pressed(mapping, &controllers),
-        };
+        let gyro_active = gyro_output_active(&config, &controllers, &mut gyro_activation);
         if gyro_active {
             match config.gyro_output_mode {
                 GyroOutputMode::LeftStick => gyro_stick.apply(
@@ -671,8 +871,16 @@ fn run_runtime(
             && last_diagnostics.elapsed() >= Duration::from_millis(config.diagnostics_interval_ms)
         {
             for (controller, diagnostics) in controllers.iter().zip(manager.diagnostics()) {
+                let auto = if config.auto_imu_bias {
+                    auto_imu_bias
+                        .get(&mac_key(controller.mac))
+                        .copied()
+                        .unwrap_or(ZERO_IMU_BIAS)
+                } else {
+                    ZERO_IMU_BIAS
+                };
                 let line = format!(
-                    "诊断 slot={} connected={} reports={} invalid={} report_id={:?} buttons=0x{:05X} sticks={:?} battery={}/4",
+                    "诊断 slot={} connected={} reports={} invalid={} report_id={:?} buttons=0x{:05X} sticks={:?} gyro_active={} motion_us={} gyro=({:.2},{:.2},{:.2}) auto_bias=({:.4},{:.4},{:.4} | {:.4},{:.4},{:.4}) battery={}/4",
                     controller.slot,
                     controller.state.connected,
                     diagnostics.reports_received,
@@ -680,6 +888,17 @@ fn run_runtime(
                     diagnostics.last_report_id,
                     controller.state.buttons,
                     controller.state.sticks,
+                    gyro_active,
+                    controller.state.motion_timestamp_us,
+                    controller.state.gyro[0],
+                    controller.state.gyro[1],
+                    controller.state.gyro[2],
+                    auto.0[0],
+                    auto.0[1],
+                    auto.0[2],
+                    auto.1[0],
+                    auto.1[1],
+                    auto.1[2],
                     controller.state.battery,
                 );
                 println!("{line}");
@@ -746,6 +965,51 @@ fn run_runtime(
 
 fn button_pressed(buttons: u32, button: Button) -> bool {
     buttons & (1u32 << button as u8) != 0
+}
+
+/// Edge/hold tracking for the configured `active_gyro` trigger. In hold mode
+/// (`gyro_hold_toggle=true`) gyro is active while the trigger is held; in
+/// toggle mode each press flips the latched state.
+#[derive(Default)]
+struct GyroActivation {
+    latched: bool,
+    previous_pressed: bool,
+}
+
+impl GyroActivation {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Whether gyro mouse/stick output is active for this frame. The master switch
+/// must be on; an unconfigured `active_gyro` mapping means always active.
+fn gyro_output_active(
+    config: &Config,
+    controllers: &[ControllerInfo],
+    activation: &mut GyroActivation,
+) -> bool {
+    if !config.enable_gyro {
+        activation.reset();
+        return false;
+    }
+    match config.active_gyro {
+        MappingConfig::Disabled => true,
+        mapping => {
+            let pressed = mapping_pressed(mapping, controllers);
+            if config.gyro_hold_toggle {
+                activation.reset();
+                activation.previous_pressed = pressed;
+                pressed
+            } else {
+                if pressed && !activation.previous_pressed {
+                    activation.latched = !activation.latched;
+                }
+                activation.previous_pressed = pressed;
+                activation.latched
+            }
+        }
+    }
 }
 
 /// Whether a dynamic mapping source (keyboard, mouse or controller button)
@@ -829,6 +1093,24 @@ mod tests {
 
     #[test]
     fn imu_calibration_uses_median_and_round_trips_by_mac() {
+        let manual = ([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]);
+        let auto = ([0.01, -0.02, 0.03], [-0.04, 0.05, -0.06]);
+        assert_eq!(combined_imu_bias(manual, auto, false), manual);
+        let total = combined_imu_bias(manual, auto, true);
+        for (actual, expected) in total.0.iter().zip([0.11, 0.18, 0.33]) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+        assert!((total.1[0] - 0.36).abs() < 1e-6);
+        assert!((total.1[1] - 0.55).abs() < 1e-6);
+        assert!((total.1[2] - 0.54).abs() < 1e-6);
+        let summed = add_bias_axis([0.1, 0.2, 0.3], [0.02, -0.03, 0.04]);
+        for (actual, expected) in summed.iter().zip([0.12, 0.17, 0.34]) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn imu_calibration_round_trips_by_mac() {
         let mut samples = [9.0, 1.0, 3.0, 2.0];
         assert_eq!(median(&mut samples), 2.5);
         let path = std::env::temp_dir().join(format!(
@@ -843,5 +1125,71 @@ mod tests {
         save_imu_calibrations(&path, &values).unwrap();
         assert_eq!(load_imu_calibrations(&path), values);
         let _ = std::fs::remove_file(path);
+    }
+
+    fn controller_with_buttons(connected: bool, buttons: u32) -> ControllerInfo {
+        ControllerInfo {
+            slot: 0,
+            mac: [0; 6],
+            state: betterjoy::controller::ControllerState {
+                connected,
+                buttons,
+                ..betterjoy::controller::ControllerState::default()
+            },
+        }
+    }
+
+    #[test]
+    fn gyro_output_respects_enable_switch_hold_mapping_and_mouse_mode() {
+        let controller = controller_with_buttons(true, 0);
+        let controllers = [controller.clone()];
+        let mut config = Config {
+            gyro_output_mode: GyroOutputMode::Mouse,
+            ..Config::default()
+        };
+
+        let mut activation = GyroActivation::default();
+        // Unconfigured active_gyro means always active when master switch is on.
+        assert!(gyro_output_active(&config, &controllers, &mut activation));
+
+        // Master switch disables gyro regardless of mapping/held button.
+        config.enable_gyro = false;
+        config.active_gyro = MappingConfig::TargetButton(12);
+        let held = [controller_with_buttons(true, 1 << 12)];
+        assert!(!gyro_output_active(&config, &held, &mut activation));
+
+        // With master switch on, a configured button activates only while held.
+        config.enable_gyro = true;
+        assert!(!gyro_output_active(&config, &controllers, &mut activation));
+        assert!(gyro_output_active(&config, &held, &mut activation));
+        assert!(!gyro_output_active(
+            &config,
+            &[controller_with_buttons(false, 1 << 12)],
+            &mut activation
+        ));
+    }
+
+    #[test]
+    fn gyro_activation_toggle_mode_latches_until_next_press() {
+        let mut config = Config {
+            active_gyro: MappingConfig::TargetButton(12),
+            gyro_hold_toggle: false,
+            ..Config::default()
+        };
+        let idle = [controller_with_buttons(true, 0)];
+        let held = [controller_with_buttons(true, 1 << 12)];
+        let mut activation = GyroActivation::default();
+        assert!(!gyro_output_active(&config, &idle, &mut activation));
+        assert!(gyro_output_active(&config, &held, &mut activation));
+        assert!(gyro_output_active(&config, &idle, &mut activation));
+        assert!(!gyro_output_active(&config, &held, &mut activation));
+        assert!(!gyro_output_active(&config, &idle, &mut activation));
+
+        // Hold mode overrides latch behaviour.
+        config.gyro_hold_toggle = true;
+        activation.reset();
+        assert!(!gyro_output_active(&config, &idle, &mut activation));
+        assert!(gyro_output_active(&config, &held, &mut activation));
+        assert!(!gyro_output_active(&config, &idle, &mut activation));
     }
 }

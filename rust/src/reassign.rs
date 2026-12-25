@@ -116,10 +116,7 @@ impl MapRow {
     }
 
     fn default_value(self) -> MappingConfig {
-        match self {
-            Self::ResetMouse => MappingConfig::TargetButton(10),
-            Self::Capture | Self::Home | Self::ActiveGyro => MappingConfig::Disabled,
-        }
+        MappingConfig::Disabled
     }
 }
 
@@ -183,15 +180,9 @@ fn button_name(index: u8) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
-fn pretty_name(row: MapRow, mapping: MappingConfig) -> String {
+fn pretty_name(_row: MapRow, mapping: MappingConfig) -> String {
     match mapping {
-        MappingConfig::Disabled => {
-            if row == MapRow::Home {
-                "Guide".to_owned()
-            } else {
-                "未设置".to_owned()
-            }
-        }
+        MappingConfig::Disabled => "未配置".to_owned(),
         MappingConfig::Key(vk) => key_name(vk),
         MappingConfig::Mouse(button) => mouse_button_name(button),
         MappingConfig::TargetButton(index) => button_name(index)
@@ -261,9 +252,10 @@ unsafe fn show_mapping_menu(button: HWND, state: &mut DialogState, row_index: us
     if menu.is_null() {
         return;
     }
+    AppendMenuW(menu, MF_STRING, 1, wide("未配置").as_ptr());
     for (index, (bit, name)) in BUTTON_NAMES.iter().enumerate() {
         let text = wide(&format!("{name}  (joy_{bit})"));
-        AppendMenuW(menu, MF_STRING, index + 1, text.as_ptr());
+        AppendMenuW(menu, MF_STRING, index + 2, text.as_ptr());
     }
     let mut rect = RECT {
         left: 0,
@@ -283,8 +275,10 @@ unsafe fn show_mapping_menu(button: HWND, state: &mut DialogState, row_index: us
     );
     PostMessageW(state.dialog, WM_NULL, 0, 0);
     DestroyMenu(menu);
-    if command > 0 {
-        if let Some(&(bit, _)) = BUTTON_NAMES.get(command as usize - 1) {
+    if command == 1 {
+        set_row_mapping(state, row_index, MappingConfig::Disabled);
+    } else if command > 1 {
+        if let Some(&(bit, _)) = BUTTON_NAMES.get(command as usize - 2) {
             set_row_mapping(state, row_index, MappingConfig::TargetButton(bit));
         }
     }

@@ -6,9 +6,10 @@ use crate::controller::ControllerInfo;
 use crate::imu::{MAX_MOTION_DT_US, MOTION_TIMESTAMP_WRAP_US};
 
 const PIXELS_PER_RADIAN: f32 = 500.0;
-const DEAD_ZONE_RADIANS: f32 = 0.0002;
+/// Per-frame dead zone expressed as angular velocity (rad/s) so it stays
+/// consistent across different report intervals (0.04 rad/s ≈ 2.3°/s).
+const DEAD_ZONE_RAD_PER_SEC: f32 = 0.04;
 const MAX_PIXELS_PER_FRAME: f32 = 200.0;
-const RAD_TO_DEG: f32 = 180.0 / std::f32::consts::PI;
 
 /// Runtime tuning for the Pro Controller's gyro-to-mouse mapping.
 /// Which virtual stick receives gyro motion.
@@ -30,12 +31,16 @@ impl StickTarget {
 /// Runtime tuning for the Pro Controller's gyro-to-joystick mapping.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GyroStickOptions {
-    /// 原版 `GyroStickSensitivityX`（默认 40.0）。
+    /// 原版 `GyroStickSensitivityX`（默认 40.0，单位：摇杆偏移量/弧度）。
     pub sensitivity_x: f32,
-    /// 原版 `GyroStickSensitivityY`（默认 10.0，允许负值反转方向）。
+    /// 原版 `GyroStickSensitivityY`（默认 10.0，允许负值反转方向，
+    /// 单位：摇杆偏移量/弧度）。
     pub sensitivity_y: f32,
     /// 原版 `GyroStickReduction`（默认 1.5，物理摇杆幅度除以该系数）。
     pub reduction: f32,
+    /// 仅原始 IMU 模式使用的轻度 EMA 平滑百分比（0 = 关闭，最大 95）。
+    /// 数值越大越平滑、延迟略增；融合姿态模式本身已平滑，不使用该项。
+    pub smoothing: u8,
 }
 
 impl Default for GyroStickOptions {
@@ -44,6 +49,7 @@ impl Default for GyroStickOptions {
             sensitivity_x: 40.0,
             sensitivity_y: 10.0,
             reduction: 1.5,
+            smoothing: 0,
         }
     }
 }
@@ -60,14 +66,18 @@ pub struct GyroStick {
     tracker: PoseTracker,
     raw_timestamps: std::collections::HashMap<u8, u64>,
     outputs: std::collections::HashMap<u8, StickSlotOutput>,
+    /// Per-slot EMA state used only by the raw path when `smoothing > 0`.
+    smoothed: std::collections::HashMap<u8, [f32; 2]>,
 }
 
 impl GyroStick {
-    /// Forget all motion baselines while gyro-to-stick is disabled.
+    /// Forget all motion baselines while gyro-to-stick is disabled or its
+    /// mode/configuration changes.
     pub fn reset(&mut self) {
-        self.tracker.previous_angles.clear();
+        self.tracker.previous_poses.clear();
         self.raw_timestamps.clear();
         self.outputs.clear();
+        self.smoothed.clear();
     }
 
     /// Add each controller's yaw/pitch angular change to its chosen stick,
@@ -105,25 +115,35 @@ impl GyroStick {
                     continue;
                 }
             }
-            let delta = if use_filtered_imu {
-                let angles = euler_yaw_pitch(controller.state.orientation);
+            let mut delta = if use_filtered_imu {
                 self.tracker
-                    .sample(slot, angles)
-                    .map(|[yaw, pitch]| [yaw, -pitch])
+                    .sample(
+                        slot,
+                        controller.state.orientation,
+                        controller.state.motion_timestamp_us,
+                    )
+                    .map(|[yaw, pitch]| [-yaw, -pitch])
             } else {
                 self.raw_delta(controller)
             };
+            if !use_filtered_imu && options.smoothing > 0 {
+                if let Some(raw) = delta {
+                    let alpha = 1.0 - f32::from(options.smoothing.min(95)) / 100.0;
+                    let smoothed = self.smoothed.entry(slot).or_insert(raw);
+                    smoothed[0] += (raw[0] - smoothed[0]) * alpha;
+                    smoothed[1] += (raw[1] - smoothed[1]) * alpha;
+                    delta = Some(*smoothed);
+                } else {
+                    delta = self.smoothed.get(&slot).copied();
+                }
+            }
             // The physical stick range is reduced even when no new IMU sample
             // arrived, matching the original joystick path.
             let [yaw, pitch] = delta.unwrap_or([0.0, 0.0]);
-            // Filtered pose deltas are radians just like the original
-            // `cur_rotation`; raw angular velocity in the original is
-            // degrees/second, while ControllerState stores radians/second.
-            let sensitivity_scale = if use_filtered_imu { 1.0 } else { RAD_TO_DEG };
-            let offset = [
-                options.sensitivity_x * yaw * sensitivity_scale,
-                options.sensitivity_y * pitch * sensitivity_scale,
-            ];
+            // Both filtered pose deltas and raw angular-velocity deltas are
+            // expressed in radians, so sensitivity uses one consistent unit
+            // (stick offset per radian) across both modes.
+            let offset = [options.sensitivity_x * yaw, options.sensitivity_y * pitch];
             let mut output = [0.0_f32; 2];
             for axis in 0..2 {
                 let signed = physical[axis] * 2.0 - 1.0;
@@ -143,6 +163,7 @@ impl GyroStick {
         self.tracker.retain_slots(&active);
         self.raw_timestamps.retain(|slot, _| active.contains(slot));
         self.outputs.retain(|slot, _| active.contains(slot));
+        self.smoothed.retain(|slot, _| active.contains(slot));
     }
 
     fn raw_delta(&mut self, controller: &ControllerInfo) -> Option<[f32; 2]> {
@@ -157,10 +178,16 @@ impl GyroStick {
             return None;
         }
         let dt = dt_us as f32 / 1_000_000.0;
-        Some(apply_dead_zone([
-            controller.state.gyro[2] * dt,
-            -controller.state.gyro[1] * dt,
-        ]))
+        Some(apply_dead_zone(
+            [
+                // Match the original raw stick axes: horizontal gyro is
+                // inverted for the Pro Controller sensor orientation, vertical
+                // is not.
+                -controller.state.gyro[2] * dt,
+                -controller.state.gyro[1] * dt,
+            ],
+            dt,
+        ))
     }
 }
 
@@ -196,7 +223,7 @@ impl GyroMouse {
     /// Forget all pose baselines, for example while the feature is disabled or
     /// when switching between filtered and raw IMU sources.
     pub fn reset(&mut self) {
-        self.tracker.previous_angles.clear();
+        self.tracker.previous_poses.clear();
         self.raw_timestamps.clear();
         self.fractional_pixels = [0.0; 2];
     }
@@ -209,7 +236,7 @@ impl GyroMouse {
         } else {
             accumulate_raw_motion(&mut self.raw_timestamps, controllers)
         };
-        let pixels = apply_sensitivity_xy(motion, options.sensitivity_x, options.sensitivity_y);
+        let pixels = gyro_mouse_pixels(motion, options);
         let [dx, dy] = quantize_with_remainder(pixels, &mut self.fractional_pixels);
         if dx != 0 || dy != 0 {
             send_mouse_motion(dx, dy);
@@ -217,12 +244,13 @@ impl GyroMouse {
     }
 }
 
-/// Sum this frame's raw angular-velocity yaw/pitch motion in radians.
+/// Sum this frame's raw angular-velocity yaw/pitch motion as pixel steps
+/// (same units as [`accumulate_mouse_motion`] before sensitivity scaling).
 fn accumulate_raw_motion(
     timestamps: &mut std::collections::HashMap<u8, u64>,
     controllers: &[ControllerInfo],
 ) -> [f32; 2] {
-    let mut radians = [0.0; 2];
+    let mut pixels = [0.0; 2];
     let mut active = HashSet::new();
     for controller in controllers {
         if !controller.state.connected || controller.state.motion_timestamp_us == 0 {
@@ -238,39 +266,52 @@ fn accumulate_raw_motion(
             continue;
         }
         let dt = dt_us as f32 / 1_000_000.0;
-        let [yaw, pitch] = apply_dead_zone([
-            controller.state.gyro[2] * dt,
-            -controller.state.gyro[1] * dt,
-        ]);
-        radians[0] += yaw;
-        radians[1] += pitch;
+        let [yaw, pitch] = apply_dead_zone(
+            [
+                controller.state.gyro[2] * dt,
+                -controller.state.gyro[1] * dt,
+            ],
+            dt,
+        );
+        pixels[0] += yaw * PIXELS_PER_RADIAN;
+        pixels[1] += pitch * PIXELS_PER_RADIAN;
     }
     timestamps.retain(|slot, _| active.contains(slot));
-    radians
+    pixels
 }
 
-/// Per-slot fused-pose baselines used to derive frame-to-frame yaw/pitch deltas.
+/// Per-slot fused-pose baselines used to derive frame-to-frame rotation vectors.
 #[derive(Default)]
 struct PoseTracker {
-    previous_angles: HashMap<u8, [f32; 2]>,
+    previous_poses: HashMap<u8, ([f32; 4], u64)>,
 }
 
 impl PoseTracker {
-    /// Track one valid sample for `slot`. The first sample only establishes a
-    /// baseline and returns `None`; later samples return dead-zoned yaw/pitch
-    /// deltas in radians.
-    fn sample(&mut self, slot: u8, angles: [f32; 2]) -> Option<[f32; 2]> {
-        let previous = self.previous_angles.insert(slot, angles)?;
-        Some(apply_dead_zone(pose_angle_delta(previous, angles)))
+    /// Track one valid fused-pose sample for `slot`. The first sample only
+    /// establishes a baseline and returns `None`; later samples return
+    /// dead-zoned yaw/pitch rotation-vector components in radians.
+    fn sample(&mut self, slot: u8, orientation: [f32; 4], timestamp_us: u64) -> Option<[f32; 2]> {
+        let current = normalized_orientation(orientation)?;
+        let now = timestamp_us % MOTION_TIMESTAMP_WRAP_US;
+        let (previous_orientation, previous_timestamp) =
+            self.previous_poses.insert(slot, (current, now))?;
+        let dt_us =
+            (now + MOTION_TIMESTAMP_WRAP_US - previous_timestamp) % MOTION_TIMESTAMP_WRAP_US;
+        if dt_us == 0 || dt_us > MAX_MOTION_DT_US {
+            return Some([0.0, 0.0]);
+        }
+        let delta = quaternion_delta_yaw_pitch(previous_orientation, current);
+        Some(apply_dead_zone(delta, dt_us as f32 / 1_000_000.0))
     }
 
     /// Drop baselines for slots that are no longer reporting active motion.
     fn retain_slots(&mut self, active: &HashSet<u8>) {
-        self.previous_angles.retain(|slot, _| active.contains(slot));
+        self.previous_poses.retain(|slot, _| active.contains(slot));
     }
 }
 
-/// Sum this frame's relative mouse movement in pixels across active controllers.
+/// Sum this frame's relative mouse movement in pixel units across active
+/// controllers using quaternion rotation-vector deltas.
 fn accumulate_mouse_motion(tracker: &mut PoseTracker, controllers: &[ControllerInfo]) -> [f32; 2] {
     let mut pixels = [0.0; 2];
     let mut active = HashSet::new();
@@ -279,8 +320,11 @@ fn accumulate_mouse_motion(tracker: &mut PoseTracker, controllers: &[ControllerI
             continue;
         }
         active.insert(controller.slot);
-        let angles = euler_yaw_pitch(controller.state.orientation);
-        if let Some([yaw, pitch]) = tracker.sample(controller.slot, angles) {
+        if let Some([yaw, pitch]) = tracker.sample(
+            controller.slot,
+            controller.state.orientation,
+            controller.state.motion_timestamp_us,
+        ) {
             pixels[0] += yaw * PIXELS_PER_RADIAN;
             pixels[1] -= pitch * PIXELS_PER_RADIAN;
         }
@@ -289,23 +333,62 @@ fn accumulate_mouse_motion(tracker: &mut PoseTracker, controllers: &[ControllerI
     pixels
 }
 
-/// Wrapped per-axis angle change between two fused yaw/pitch samples.
-fn pose_angle_delta(previous: [f32; 2], current: [f32; 2]) -> [f32; 2] {
+fn normalized_orientation(mut q: [f32; 4]) -> Option<[f32; 4]> {
+    if !q.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let norm = q.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if norm <= f32::EPSILON {
+        return None;
+    }
+    for value in &mut q {
+        *value /= norm;
+    }
+    Some(q)
+}
+
+fn quaternion_multiply(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let [aw, ax, ay, az] = a;
+    let [bw, bx, by, bz] = b;
     [
-        wrap_angle(current[0] - previous[0]),
-        wrap_angle(current[1] - previous[1]),
+        aw * bw - ax * bx - ay * by - az * bz,
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
     ]
 }
 
-/// Suppress per-frame pose jitter below the dead zone.
-fn apply_dead_zone(delta: [f32; 2]) -> [f32; 2] {
+/// Incremental rotation vector (yaw around Z, pitch around Y) from `previous`
+/// to `current` expressed in the controller's local frame. This replaces
+/// global Euler differences so large tilts/rolls do not couple the axes.
+fn quaternion_delta_yaw_pitch(previous: [f32; 4], current: [f32; 4]) -> [f32; 2] {
+    let conjugate = [previous[0], -previous[1], -previous[2], -previous[3]];
+    let [mut w, mut x, mut y, mut z] = quaternion_multiply(conjugate, current);
+    if w < 0.0 {
+        w = -w;
+        x = -x;
+        y = -y;
+        z = -z;
+    }
+    let vector_length = (x * x + y * y + z * z).sqrt();
+    if vector_length <= 1e-8 {
+        return [0.0, 0.0];
+    }
+    let angle = 2.0 * vector_length.atan2(w);
+    let scale = angle / vector_length;
+    [z * scale, y * scale]
+}
+
+/// Suppress per-frame jitter below the equivalent angular-velocity threshold.
+fn apply_dead_zone(delta: [f32; 2], dt_seconds: f32) -> [f32; 2] {
+    let threshold = DEAD_ZONE_RAD_PER_SEC * dt_seconds.max(0.0);
     [
-        if delta[0].abs() >= DEAD_ZONE_RADIANS {
+        if delta[0].abs() >= threshold {
             delta[0]
         } else {
             0.0
         },
-        if delta[1].abs() >= DEAD_ZONE_RADIANS {
+        if delta[1].abs() >= threshold {
             delta[1]
         } else {
             0.0
@@ -329,6 +412,18 @@ fn quantize_and_clamp(pixels: [f32; 2]) -> [i32; 2] {
 #[cfg(test)]
 fn apply_sensitivity(pixels: [f32; 2], sensitivity: u16) -> [f32; 2] {
     apply_sensitivity_xy(pixels, sensitivity, sensitivity)
+}
+
+/// Convert raw/filtered motion into signed mouse pixels. Pro Controller sensor
+/// axes are opposite to Windows cursor conventions on both horizontal and
+/// vertical axes (original BetterJoy negates gyro Y/Z when feeding its AHRS),
+/// so both axes are flipped to keep physical rotation direction consistent.
+fn gyro_mouse_pixels(motion: [f32; 2], options: GyroMouseOptions) -> [f32; 2] {
+    apply_sensitivity_xy(
+        [-motion[0], -motion[1]],
+        options.sensitivity_x,
+        options.sensitivity_y,
+    )
 }
 
 fn apply_sensitivity_xy(pixels: [f32; 2], sensitivity_x: u16, sensitivity_y: u16) -> [f32; 2] {
@@ -376,16 +471,6 @@ fn send_mouse_motion(dx: i32, dy: i32) {
     }
 }
 
-fn euler_yaw_pitch([w, x, y, z]: [f32; 4]) -> [f32; 2] {
-    let pitch = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0).asin();
-    let yaw = (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z));
-    [yaw, pitch]
-}
-
-fn wrap_angle(angle: f32) -> f32 {
-    (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,11 +490,28 @@ mod tests {
         }
     }
 
+    fn yaw_orientation(yaw: f32) -> [f32; 4] {
+        let half = yaw * 0.5;
+        [half.cos(), 0.0, 0.0, half.sin()]
+    }
+
+    fn orientation(yaw: f32, pitch: f32) -> [f32; 4] {
+        let hy = pitch * 0.5;
+        let hp = yaw * 0.5;
+        quaternion_multiply(
+            [hy.cos(), 0.0, hy.sin(), 0.0],
+            [hp.cos(), 0.0, 0.0, hp.sin()],
+        )
+    }
+
     #[test]
     fn first_sample_only_establishes_baseline() {
         let mut tracker = PoseTracker::default();
-        assert_eq!(tracker.sample(0, [1.2, -0.4]), None);
-        assert_eq!(tracker.sample(0, [1.2, -0.4]), Some([0.0, 0.0]));
+        assert_eq!(tracker.sample(0, orientation(1.2, -0.4), 5_000), None);
+        assert_eq!(
+            tracker.sample(0, orientation(1.2, -0.4), 10_000),
+            Some([0.0, 0.0])
+        );
 
         let mut tracker = PoseTracker::default();
         let first = [controller(0, true, 5_000, 1.0)];
@@ -428,42 +530,46 @@ mod tests {
     #[test]
     fn yaw_delta_wraps_across_pi_boundary() {
         let mut tracker = PoseTracker::default();
-        assert_eq!(tracker.sample(0, [3.13, 0.0]), None);
+        assert_eq!(tracker.sample(0, yaw_orientation(3.13), 5_000), None);
         let delta = tracker
-            .sample(0, [-3.13, 0.0])
+            .sample(0, yaw_orientation(-3.13), 10_000)
             .expect("second sample has a delta");
         let expected = std::f32::consts::TAU - 6.26;
         assert!(
-            (delta[0] - expected).abs() < 1e-4,
+            (delta[0] - expected).abs() < 1e-3,
             "wrapped delta was {}",
             delta[0]
         );
         assert_eq!(delta[1], 0.0);
-
-        let wrapped = wrap_angle(-3.13 - 3.13);
-        assert!(wrapped.abs() < 0.03, "wrapped delta was {wrapped}");
     }
 
     #[test]
     fn dead_zone_suppresses_jitter_without_accumulating() {
         let mut tracker = PoseTracker::default();
-        assert_eq!(tracker.sample(0, [0.0, 0.0]), None);
-        assert_eq!(tracker.sample(0, [0.00005, -0.0001]), Some([0.0, 0.0]));
-        // Still below the threshold even though the total shift from the
-        // original baseline now exceeds it.
-        assert_eq!(tracker.sample(0, [0.00008, -0.00012]), Some([0.0, 0.0]));
+        assert_eq!(tracker.sample(0, orientation(0.0, 0.0), 5_000), None);
+        assert_eq!(
+            tracker.sample(0, orientation(0.00005, -0.0001), 10_000),
+            Some([0.0, 0.0])
+        );
+        // Still below the angular-velocity threshold even though the total
+        // shift from the original baseline now exceeds it.
+        assert_eq!(
+            tracker.sample(0, orientation(0.00008, -0.00012), 15_000),
+            Some([0.0, 0.0])
+        );
 
         let delta = tracker
-            .sample(0, [0.01, -0.02])
+            .sample(0, orientation(0.01, -0.02), 20_000)
             .expect("deliberate motion is kept");
         assert!(delta[0] > 0.0 && delta[1] < 0.0);
 
+        let threshold = DEAD_ZONE_RAD_PER_SEC * 0.005;
         assert_eq!(
-            apply_dead_zone([DEAD_ZONE_RADIANS, -DEAD_ZONE_RADIANS]),
-            [DEAD_ZONE_RADIANS, -DEAD_ZONE_RADIANS]
+            apply_dead_zone([threshold, -threshold], 0.005),
+            [threshold, -threshold]
         );
         assert_eq!(
-            apply_dead_zone([DEAD_ZONE_RADIANS * 0.9, -DEAD_ZONE_RADIANS * 0.9]),
+            apply_dead_zone([threshold * 0.9, -threshold * 0.9], 0.005),
             [0.0, 0.0]
         );
     }
@@ -524,10 +630,16 @@ mod tests {
     #[test]
     fn controller_slots_keep_independent_baselines() {
         let mut tracker = PoseTracker::default();
-        assert_eq!(tracker.sample(0, [0.0, 0.0]), None);
-        assert_eq!(tracker.sample(1, [1.0, -0.5]), None);
-        assert_eq!(tracker.sample(0, [0.25, 0.0]), Some([0.25, 0.0]));
-        assert_eq!(tracker.sample(1, [1.0, -0.5]), Some([0.0, 0.0]));
+        assert_eq!(tracker.sample(0, orientation(0.0, 0.0), 5_000), None);
+        assert_eq!(tracker.sample(1, orientation(1.0, -0.5), 5_000), None);
+        let delta = tracker
+            .sample(0, orientation(0.25, 0.0), 10_000)
+            .expect("slot 0 movement");
+        assert!((delta[0] - 0.25).abs() < 1e-3);
+        assert_eq!(
+            tracker.sample(1, orientation(1.0, -0.5), 10_000),
+            Some([0.0, 0.0])
+        );
 
         let mut tracker = PoseTracker::default();
         let baseline = [
@@ -560,7 +672,7 @@ mod tests {
             accumulate_mouse_motion(&mut tracker, &disconnected),
             [0.0, 0.0]
         );
-        assert!(!tracker.previous_angles.contains_key(&0));
+        assert!(!tracker.previous_poses.contains_key(&0));
 
         // Reconnecting at a very different orientation only rebuilds the
         // baseline instead of applying a jump against the stale pose.
@@ -588,8 +700,8 @@ mod tests {
         ];
         let pixels = accumulate_mouse_motion(&mut tracker, &partial);
         assert!(pixels[0] > 40.0 && pixels[0] < 60.0);
-        assert!(!tracker.previous_angles.contains_key(&0));
-        assert!(tracker.previous_angles.contains_key(&1));
+        assert!(!tracker.previous_poses.contains_key(&0));
+        assert!(tracker.previous_poses.contains_key(&1));
     }
 
     #[test]
@@ -603,7 +715,7 @@ mod tests {
             accumulate_mouse_motion(&mut tracker, &[controller(0, true, 0, 0.5)]),
             [0.0, 0.0]
         );
-        assert!(!tracker.previous_angles.contains_key(&0));
+        assert!(!tracker.previous_poses.contains_key(&0));
     }
 
     #[test]
@@ -614,12 +726,15 @@ mod tests {
             [0.0, 0.0]
         );
         mouse.reset();
-        assert!(mouse.tracker.previous_angles.is_empty());
+        assert!(mouse.tracker.previous_poses.is_empty());
     }
 
     #[test]
     fn identity_orientation_has_no_mouse_angles() {
-        assert_eq!(euler_yaw_pitch([1.0, 0.0, 0.0, 0.0]), [0.0, 0.0]);
+        assert_eq!(
+            quaternion_delta_yaw_pitch([1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]),
+            [0.0, 0.0]
+        );
     }
 
     fn motion_controller(slot: u8, timestamp_us: u64, gyro: [f32; 3]) -> ControllerInfo {
@@ -644,8 +759,8 @@ mod tests {
         assert_eq!(accumulate_raw_motion(&mut timestamps, &first), [0.0, 0.0]);
         let second = [motion_controller(0, 30_000, [0.0, -1.0, 2.0])];
         let delta = accumulate_raw_motion(&mut timestamps, &second);
-        assert!((delta[0] - 0.03).abs() < 1e-5, "yaw {delta:?}");
-        assert!((delta[1] - 0.015).abs() < 1e-5, "pitch {delta:?}");
+        assert!((delta[0] - 15.0).abs() < 1e-3, "yaw {delta:?}");
+        assert!((delta[1] - 7.5).abs() < 1e-3, "pitch {delta:?}");
         // Abnormal gaps are ignored.
         assert_eq!(
             accumulate_raw_motion(&mut timestamps, &[motion_controller(0, 500_000, [0.0; 3])]),
@@ -675,13 +790,14 @@ mod tests {
             false,
             GyroStickOptions::default(),
         );
-        // Convert the raw gyro delta to degrees before applying the original
-        // sensitivity. Both axes saturate with these deliberately large test
-        // values.
+        // Raw gyro delta is already in radians and uses the same sensitivity
+        // unit as filtered mode. Horizontal yaw is inverted for Pro Controller
+        // axes; vertical pitch is positive. Offsets are -2.4 and +0.30.
         assert!((controller.state.sticks[0][0] - 0.5).abs() < 1e-6);
         assert!((controller.state.sticks[0][1] - 0.5).abs() < 1e-6);
-        assert_eq!(controller.state.sticks[1][0], 1.0);
-        assert_eq!(controller.state.sticks[1][1], 1.0);
+        assert_eq!(controller.state.sticks[1][0], 0.0);
+        let expected_y = 0.5 + (0.03_f32 * 10.0) / 2.0;
+        assert!((controller.state.sticks[1][1] - expected_y).abs() < 1e-6);
 
         // Repeated polling with the same report timestamp and same physical
         // stick reuses the cached output instead of re-applying/dropping gyro.
@@ -718,6 +834,7 @@ mod tests {
             sensitivity_x: 3.3,
             sensitivity_y: -3.3,
             reduction: 1.5,
+            smoothing: 0,
         };
         stick.apply(
             std::slice::from_mut(&mut controller),
@@ -733,9 +850,66 @@ mod tests {
             false,
             options,
         );
-        // Raw gyro is radians/second here but original BetterJoy sensitivity
-        // is applied to degrees/second: 0.0075 rad * 180/pi * 3.3.
-        assert_eq!(controller.state.sticks[1], [1.0, 1.0]);
+        // Raw gyro delta is -0.0075 rad on both axes: X uses +3.3 and is
+        // negated (yaw), Y uses -3.3 and is negated (pitch), so X shifts left
+        // and Y shifts up.
+        let expected_x = 0.5 + (-0.0075_f32 * 3.3) / 2.0;
+        let expected_y = 0.5 + (0.0075_f32 * 3.3) / 2.0;
+        assert!((controller.state.sticks[1][0] - expected_x).abs() < 1e-6);
+        assert!((controller.state.sticks[1][1] - expected_y).abs() < 1e-6);
+    }
+
+    #[test]
+    fn raw_and_filtered_gyro_stick_share_radian_scale() {
+        let options = GyroStickOptions {
+            sensitivity_x: 40.0,
+            sensitivity_y: 10.0,
+            reduction: 1.5,
+            smoothing: 0,
+        };
+        let mut raw_controller = motion_controller(0, 30_000, [0.0, 0.0, 0.0]);
+        raw_controller.state.sticks = [[0.5, 0.5], [0.5, 0.5]];
+        let mut filtered_controller = controller(0, true, 5_000, 0.0);
+        filtered_controller.state.sticks = [[0.5, 0.5], [0.5, 0.5]];
+        let mut raw_stick = GyroStick::default();
+        let mut filtered_stick = GyroStick::default();
+        // Baseline samples.
+        raw_controller.state.motion_timestamp_us = 15_000;
+        raw_stick.apply(
+            std::slice::from_mut(&mut raw_controller),
+            StickTarget::Right,
+            false,
+            options,
+        );
+        filtered_stick.apply(
+            std::slice::from_mut(&mut filtered_controller),
+            StickTarget::Right,
+            true,
+            options,
+        );
+        // Same 0.02 radian yaw rotation over a 15 ms report interval.
+        raw_controller.state.motion_timestamp_us = 30_000;
+        raw_controller.state.gyro = [0.0, 0.0, 0.02 / 0.015];
+        raw_stick.apply(
+            std::slice::from_mut(&mut raw_controller),
+            StickTarget::Right,
+            false,
+            options,
+        );
+        filtered_controller.state.motion_timestamp_us = 10_000;
+        let half_yaw = 0.02_f32 * 0.5;
+        filtered_controller.state.orientation = [half_yaw.cos(), 0.0, 0.0, half_yaw.sin()];
+        filtered_stick.apply(
+            std::slice::from_mut(&mut filtered_controller),
+            StickTarget::Right,
+            true,
+            options,
+        );
+        let expected = 0.5 - (0.02_f32 * 40.0) / 2.0;
+        assert!((raw_controller.state.sticks[1][0] - expected).abs() < 1e-3);
+        assert!((filtered_controller.state.sticks[1][0] - expected).abs() < 1e-3);
+        assert_eq!(raw_controller.state.sticks[1][1], 0.5);
+        assert_eq!(filtered_controller.state.sticks[1][1], 0.5);
     }
 
     #[test]
@@ -746,6 +920,7 @@ mod tests {
             sensitivity_x: 3.3,
             sensitivity_y: -3.3,
             reduction: 1.5,
+            smoothing: 0,
         };
         let mut stick = GyroStick::default();
         stick.apply(
@@ -762,8 +937,9 @@ mod tests {
             true,
             options,
         );
-        let expected = 0.5 + (0.05_f32 * 3.3) / 2.0;
-        assert!((controller.state.sticks[1][0] - expected).abs() < 1e-3);
+        let expected_x = 0.5 - (0.05_f32 * 3.3) / 2.0;
+        assert!((controller.state.sticks[1][0] - expected_x).abs() < 1e-3);
+        assert!((controller.state.sticks[1][1] - 0.5).abs() < 1e-6);
     }
 
     #[test]
@@ -789,9 +965,81 @@ mod tests {
             GyroStickOptions::default(),
         );
         assert_eq!(controller.state.sticks[1], [0.5, 0.5]);
-        // yaw delta 0.1 rad * 40 = +4.0 saturates; pitch stays central.
-        assert_eq!(controller.state.sticks[0][0], 1.0);
+        // yaw delta 0.1 rad * 40 = -4.0 saturates left; pitch stays central.
+        assert_eq!(controller.state.sticks[0][0], 0.0);
         assert!((controller.state.sticks[0][1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn quaternion_delta_is_local_and_decoupled_from_base_roll() {
+        let half = std::f32::consts::FRAC_PI_4; // 90° roll around X
+        let base = [half.cos(), half.sin(), 0.0, 0.0];
+        let rotated = quaternion_multiply(base, yaw_orientation(0.08));
+        let [yaw, pitch] = quaternion_delta_yaw_pitch(base, rotated);
+        assert!((yaw - 0.08).abs() < 1e-4, "yaw {yaw}");
+        assert!(pitch.abs() < 1e-4, "pitch {pitch}");
+    }
+
+    #[test]
+    fn raw_gyro_stick_smoothing_blends_only_raw_mode() {
+        let options = GyroStickOptions {
+            smoothing: 50,
+            ..GyroStickOptions::default()
+        };
+        let mut controller = motion_controller(0, 15_000, [0.0, 0.0, 0.0]);
+        controller.state.sticks = [[0.5, 0.5], [0.5, 0.5]];
+        let mut stick = GyroStick::default();
+        stick.apply(
+            std::slice::from_mut(&mut controller),
+            StickTarget::Right,
+            false,
+            options,
+        );
+        controller.state.motion_timestamp_us = 30_000;
+        controller.state.gyro = [0.0, 0.0, -1.0];
+        stick.apply(
+            std::slice::from_mut(&mut controller),
+            StickTarget::Right,
+            false,
+            options,
+        );
+        // First raw delta +0.015 rad * 40 = +0.6 → output 0.8.
+        assert!((controller.state.sticks[1][0] - 0.8).abs() < 1e-4);
+        controller.state.motion_timestamp_us = 45_000;
+        controller.state.gyro = [0.0, 0.0, 1.0];
+        controller.state.sticks[1] = [0.5, 0.5];
+        stick.apply(
+            std::slice::from_mut(&mut controller),
+            StickTarget::Right,
+            false,
+            options,
+        );
+        // EMA(0.6, -0.6, 50%) = 0.0 → output 0.5.
+        assert!((controller.state.sticks[1][0] - 0.5).abs() < 1e-4);
+        controller.state.motion_timestamp_us = 60_000;
+        controller.state.sticks[1] = [0.5, 0.5];
+        stick.apply(
+            std::slice::from_mut(&mut controller),
+            StickTarget::Right,
+            false,
+            options,
+        );
+        // EMA(0.0, -0.6, 50%) = -0.3 → output 0.35.
+        assert!((controller.state.sticks[1][0] - 0.35).abs() < 1e-4);
+    }
+
+    #[test]
+    fn gyro_mouse_flips_both_axes_and_scales_by_sensitivity() {
+        let options = GyroMouseOptions {
+            sensitivity_x: 1200,
+            sensitivity_y: 800,
+            use_filtered_imu: false,
+        };
+        // Positive yaw/pitch motion (already scaled by PIXELS_PER_RADIAN)
+        // must produce negative dx/dy (Pro sensor axes are inverted relative
+        // to Windows cursor movement) and scale directly by sensitivity.
+        assert_eq!(gyro_mouse_pixels([250.0, 250.0], options), [-600.0, -400.0]);
+        assert_eq!(gyro_mouse_pixels([-125.0, 375.0], options), [300.0, -600.0]);
     }
 
     #[test]

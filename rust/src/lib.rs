@@ -1,6 +1,7 @@
 //! Platform-independent BetterJoy core. Windows HID and virtual-controller
 //! backends can build on these types without coupling protocol logic to a GUI.
 
+pub mod auto_bias;
 pub mod config;
 pub mod controller;
 pub mod dsu;
