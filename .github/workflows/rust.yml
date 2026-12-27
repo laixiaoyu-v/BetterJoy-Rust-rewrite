@@ -91,7 +91,7 @@ jobs:
           start_in_tray=false
           enable_gyro=true
           gyro_output_mode=joy_right
-          # 以下为 0.3.0 新增或调整的体感/摇杆配置
+          # 以下为 v0.3.0 新增或调整的体感/摇杆配置
           # 体感鼠标灵敏度：像素/弧度（50..=2000）；摇杆灵敏度：摇杆偏移量/弧度（-1000..=1000，负值反转）
           # 摇杆预设：柔和 40/10、标准 80/20、灵敏 160/40；旧版原始模式 6/6 约等于 344/344
           gyro_mouse_sensitivity_x=1200
@@ -99,8 +99,9 @@ jobs:
           gyro_stick_sensitivity_x=40
           gyro_stick_sensitivity_y=10
           gyro_stick_reduction=1.5
-          # 仅原始 IMU 模式生效的摇杆 EMA 平滑（0=关闭，最大 95）
-          gyro_stick_smoothing=0
+          # 仅原始 IMU 模式生效的摇杆 EMA 平滑（v0.3.1 默认 30，0=关闭，最大 95）
+          gyro_stick_smoothing=30
+          gyro_compatibility_version=1
           # 物理摇杆径向死区覆盖（原始 12 位坐标，0=自动使用出厂值/回退 200，最大 1000）
           stick_deadzone_left=0
           stick_deadzone_right=0
@@ -241,6 +242,13 @@ jobs:
           # BetterJoyR
 
           Windows x64 版本，使用原生 Win32 界面（不依赖外部 GUI 框架）。
+
+          ## v0.3.1 更新
+
+          - **更适配不同手柄**：默认使用融合姿态 `use_filtered_imu=true`，推荐保留开启以降低不同手柄/蓝牙上报节奏差异对体感连贯性的影响
+          - **原始模式轻度平滑**：`gyro_stick_smoothing` 默认从 `0` 调整为 `30`，只影响原始 IMU 体感摇杆；融合姿态模式不增加该平滑延迟，仍可手动设为 `0`
+          - **旧配置自动迁移**：首次读取无兼容标记的配置时，仅将旧默认组合 `use_filtered_imu=false` 且 `gyro_stick_smoothing=0` 升级为融合姿态和 `30` 平滑；保存时写入 `gyro_compatibility_version=1`，已标记且由用户选择的设置保持不变
+          - **详细说明**：README 增加不同手柄/蓝牙报告节奏与原始模式的兼容性说明
 
           ## v0.3.0 更新
 

@@ -180,8 +180,13 @@ pub const MAX_GYRO_STICK_SENSITIVITY: f32 = 1000.0;
 pub const MIN_GYRO_STICK_REDUCTION: f32 = 0.1;
 /// 允许的最大体感摇杆缩减系数。
 pub const MAX_GYRO_STICK_REDUCTION: f32 = 10.0;
-/// 默认的原始模式体感摇杆 EMA 平滑百分比（0 表示关闭）。
-pub const DEFAULT_GYRO_STICK_SMOOTHING: u8 = 0;
+/// 默认的原始模式体感摇杆 EMA 平滑百分比。
+///
+/// 原始模式依赖手柄报告间隔；轻度平滑可以降低不同蓝牙手柄之间的
+/// 报告节奏抖动。融合姿态模式不使用此值。
+pub const DEFAULT_GYRO_STICK_SMOOTHING: u8 = 30;
+/// 标记默认体感兼容行为已写入配置文件的 schema 版本。
+const GYRO_COMPATIBILITY_CONFIG_VERSION: u8 = 1;
 /// 允许的最大原始模式体感摇杆 EMA 平滑百分比。
 pub const MAX_GYRO_STICK_SMOOTHING: u8 = 95;
 /// 默认是否按住激活体感（原版 `GyroHoldToggle=true` 为按住，false 为切换）。
@@ -398,7 +403,7 @@ pub struct Config {
     pub gyro_stick_sensitivity_y: f32,
     /// 体感摇杆物理范围缩减系数（原版 `GyroStickReduction`，默认 1.5）。
     pub gyro_stick_reduction: f32,
-    /// 原始 IMU 模式的摇杆轻度 EMA 平滑百分比（0 关闭，最大 95；融合模式不使用）。
+    /// 原始 IMU 模式的摇杆轻度 EMA 平滑百分比（默认 30，0 关闭，最大 95；融合模式不使用）。
     pub gyro_stick_smoothing: u8,
     /// 左摇杆物理径向死区覆盖值（原始 12 位坐标；0 表示自动使用出厂值）。
     pub stick_deadzone_left: u16,
@@ -697,6 +702,7 @@ impl Config {
     /// 但已知键的值不合法或最终校验失败时返回错误。
     pub fn parse(input: &str) -> Result<Self, ConfigError> {
         let mut config = Self::default();
+        let mut has_gyro_compatibility_version = false;
         for raw_line in input.lines() {
             // 容忍 Windows 记事本写入的 UTF-8 BOM。
             let line = raw_line.trim_start_matches('\u{feff}').trim();
@@ -715,6 +721,9 @@ impl Config {
             let key = key.trim();
             let value = value.trim();
             match key {
+                "gyro_compatibility_version" => {
+                    has_gyro_compatibility_version = true;
+                }
                 "dsu_listen_address" => {
                     config.dsu_listen_address = value.to_owned();
                 }
@@ -890,6 +899,17 @@ impl Config {
                 _ => {}
             }
         }
+        // Older configurations explicitly stored the previous defaults
+        // (`use_filtered_imu=false`, `gyro_stick_smoothing=0`). Upgrade only
+        // unversioned copies of that exact pair; versioned configurations can
+        // intentionally keep raw mode and zero smoothing.
+        if !has_gyro_compatibility_version
+            && !config.use_filtered_imu
+            && config.gyro_stick_smoothing == 0
+        {
+            config.use_filtered_imu = true;
+            config.gyro_stick_smoothing = DEFAULT_GYRO_STICK_SMOOTHING;
+        }
         config.validate()?;
         Ok(config)
     }
@@ -1051,6 +1071,7 @@ gyro_stick_sensitivity_y={gyro_stick_sensitivity_y}
 gyro_stick_reduction={gyro_stick_reduction}
 # 原始 IMU 模式下摇杆体感的 EMA 平滑百分比（0=关闭，最大 95；融合姿态模式不使用）
 gyro_stick_smoothing={gyro_stick_smoothing}
+gyro_compatibility_version={gyro_compatibility_version}
 # 物理摇杆径向死区覆盖（原始 12 位坐标，范围 0..={stick_deadzone_max}；0=自动使用手柄出厂死区，缺省回退 200）
 stick_deadzone_left={stick_deadzone_left}
 stick_deadzone_right={stick_deadzone_right}
@@ -1115,6 +1136,7 @@ gyro_hold_toggle={gyro_hold_toggle}
             gyro_stick_sensitivity_y = self.gyro_stick_sensitivity_y,
             gyro_stick_reduction = self.gyro_stick_reduction,
             gyro_stick_smoothing = self.gyro_stick_smoothing,
+            gyro_compatibility_version = GYRO_COMPATIBILITY_CONFIG_VERSION,
             stick_deadzone_max = MAX_STICK_DEADZONE,
             stick_deadzone_left = self.stick_deadzone_left,
             stick_deadzone_right = self.stick_deadzone_right,
@@ -1193,6 +1215,11 @@ impl fmt::Display for Config {
         )?;
         writeln!(f, "gyro_stick_reduction={}", self.gyro_stick_reduction)?;
         writeln!(f, "gyro_stick_smoothing={}", self.gyro_stick_smoothing)?;
+        writeln!(
+            f,
+            "gyro_compatibility_version={}",
+            GYRO_COMPATIBILITY_CONFIG_VERSION
+        )?;
         writeln!(f, "stick_deadzone_left={}", self.stick_deadzone_left)?;
         writeln!(f, "stick_deadzone_right={}", self.stick_deadzone_right)?;
         writeln!(f, "use_filtered_imu={}", self.use_filtered_imu)?;
@@ -1804,7 +1831,8 @@ gyro_mouse_sensitivity_y=800\n\
 gyro_stick_sensitivity_x=40\n\
 gyro_stick_sensitivity_y=10\n\
 gyro_stick_reduction=1.5\n\
-gyro_stick_smoothing=0\n\
+gyro_stick_smoothing=30\n\
+gyro_compatibility_version=1\n\
 stick_deadzone_left=0\n\
 stick_deadzone_right=0\n\
 use_filtered_imu=true\n\
@@ -2384,7 +2412,7 @@ home_long_power_off=0
     #[test]
     fn gyro_stick_smoothing_and_hold_toggle_defaults_and_validation() {
         let default = Config::default();
-        assert_eq!(default.gyro_stick_smoothing, 0);
+        assert_eq!(default.gyro_stick_smoothing, 30);
         assert!(default.gyro_hold_toggle);
         let parsed = Config::parse("gyro_stick_smoothing=60\ngyro_hold_toggle=false\n").unwrap();
         assert_eq!(parsed.gyro_stick_smoothing, 60);
@@ -2403,6 +2431,20 @@ home_long_power_off=0
             Config::parse("gyro_hold_toggle=maybe").unwrap_err(),
             ConfigError::InvalidBoolean { .. }
         ));
+    }
+
+    #[test]
+    fn legacy_raw_gyro_defaults_are_upgraded_once() {
+        let legacy = Config::parse("use_filtered_imu=false\ngyro_stick_smoothing=0\n").unwrap();
+        assert!(legacy.use_filtered_imu);
+        assert_eq!(legacy.gyro_stick_smoothing, DEFAULT_GYRO_STICK_SMOOTHING);
+
+        let intentional_raw = Config::parse(
+            "gyro_compatibility_version=1\nuse_filtered_imu=false\ngyro_stick_smoothing=0\n",
+        )
+        .unwrap();
+        assert!(!intentional_raw.use_filtered_imu);
+        assert_eq!(intentional_raw.gyro_stick_smoothing, 0);
     }
 
     #[test]
