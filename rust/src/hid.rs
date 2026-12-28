@@ -7,7 +7,7 @@ use hidapi::{HidApi, HidDevice, HidError};
 
 use crate::config::MAX_STICK_DEADZONE;
 use crate::controller::{ControllerInfo, ControllerState};
-use crate::imu::{MotionFusion, MOTION_TIMESTAMP_WRAP_US};
+use crate::imu::{MotionFusion, MAX_MOTION_DT_US, MOTION_TIMESTAMP_WRAP_US};
 use crate::report::{
     parse_report_with_calibrations, parse_standard_report_imu_samples, parse_stick_calibration,
     StickCalibration, REPORT_ID_SIMPLE_HID, REPORT_ID_STANDARD_FULL, REPORT_ID_SUBCOMMAND_REPLY,
@@ -233,6 +233,14 @@ pub struct ConnectedController {
     reports_received: u64,
     invalid_reports: u64,
     last_report_id: Option<u8>,
+    last_motion_timestamp_us: Option<u64>,
+    last_report_interval_us: Option<u64>,
+    min_report_interval_us: Option<u64>,
+    max_report_interval_us: Option<u64>,
+    report_interval_sum_us: u128,
+    report_interval_count: u64,
+    last_report_received_at: Option<Instant>,
+    last_host_interval_us: Option<u64>,
     /// Per-device Madgwick fusion, reset whenever the controller reconnects.
     motion: MotionFusion,
     /// Whether the runtime currently consumes fused orientation (filtered IMU).
@@ -250,6 +258,11 @@ pub struct ControllerDiagnostics {
     pub reports_received: u64,
     pub invalid_reports: u64,
     pub last_report_id: Option<u8>,
+    pub last_report_interval_us: Option<u64>,
+    pub min_report_interval_us: Option<u64>,
+    pub max_report_interval_us: Option<u64>,
+    pub average_report_interval_us: Option<u64>,
+    pub last_host_interval_us: Option<u64>,
 }
 
 pub struct ControllerManager {
@@ -350,6 +363,37 @@ impl ConnectedController {
                     // Reports without an IMU block preserve the last fused pose
                     // and do not advance the fusion timestamp baseline.
                     state.orientation = self.motion.quaternion();
+                }
+                if report_id == REPORT_ID_STANDARD_FULL && state.motion_timestamp_us != 0 {
+                    let received_at = Instant::now();
+                    if let Some(previous) = self.last_report_received_at {
+                        self.last_host_interval_us = Some(
+                            received_at
+                                .duration_since(previous)
+                                .as_micros()
+                                .min(u128::from(u64::MAX)) as u64,
+                        );
+                    }
+                    self.last_report_received_at = Some(received_at);
+                    let now = state.motion_timestamp_us % MOTION_TIMESTAMP_WRAP_US;
+                    if let Some(previous) = self.last_motion_timestamp_us {
+                        let interval =
+                            (now + MOTION_TIMESTAMP_WRAP_US - previous) % MOTION_TIMESTAMP_WRAP_US;
+                        if interval > 0 && interval <= MAX_MOTION_DT_US {
+                            self.last_report_interval_us = Some(interval);
+                            self.min_report_interval_us = Some(
+                                self.min_report_interval_us
+                                    .map_or(interval, |minimum| minimum.min(interval)),
+                            );
+                            self.max_report_interval_us = Some(
+                                self.max_report_interval_us
+                                    .map_or(interval, |maximum| maximum.max(interval)),
+                            );
+                            self.report_interval_sum_us += u128::from(interval);
+                            self.report_interval_count += 1;
+                        }
+                    }
+                    self.last_motion_timestamp_us = Some(now);
                 }
                 self.info.state = state;
                 self.reports_received += 1;
@@ -748,6 +792,14 @@ impl ControllerPool {
             reports_received: 0,
             invalid_reports: 0,
             last_report_id: None,
+            last_motion_timestamp_us: None,
+            last_report_interval_us: None,
+            min_report_interval_us: None,
+            max_report_interval_us: None,
+            report_interval_sum_us: 0,
+            report_interval_count: 0,
+            last_report_received_at: None,
+            last_host_interval_us: None,
             motion: MotionFusion::with_beta(self.ahrs_beta),
             use_filtered_imu: self.use_filtered_imu,
             factory_deadzones,
@@ -922,6 +974,14 @@ impl ControllerPool {
                 reports_received: controller.reports_received,
                 invalid_reports: controller.invalid_reports,
                 last_report_id: controller.last_report_id,
+                last_report_interval_us: controller.last_report_interval_us,
+                min_report_interval_us: controller.min_report_interval_us,
+                max_report_interval_us: controller.max_report_interval_us,
+                average_report_interval_us: (controller.report_interval_count > 0).then(|| {
+                    (controller.report_interval_sum_us
+                        / u128::from(controller.report_interval_count)) as u64
+                }),
+                last_host_interval_us: controller.last_host_interval_us,
             })
             .collect()
     }
@@ -2095,6 +2155,11 @@ mod tests {
         assert_ne!(next, orientation);
         assert!((orientation_norm(next) - 1.0).abs() < 1e-4);
         assert_eq!(pool.controllers()[0].state.motion_timestamp_us, 30_000);
+        let diagnostics = pool.diagnostics();
+        assert_eq!(diagnostics[0].last_report_interval_us, Some(15_000));
+        assert_eq!(diagnostics[0].min_report_interval_us, Some(15_000));
+        assert_eq!(diagnostics[0].average_report_interval_us, Some(15_000));
+        assert_eq!(diagnostics[0].max_report_interval_us, Some(15_000));
     }
 
     #[test]

@@ -182,7 +182,6 @@ pub enum UiCommand {
     Locate(u8),
     Refresh,
     CalibrateMotion,
-    ResetAutoBias,
     ApplyConfig(Config),
     SetMappings {
         capture: MappingConfig,
@@ -207,15 +206,12 @@ enum ConfigField {
     HomeLedOn,
     UseIncrementalLights,
     UseFilteredImu,
-    AutoImuBias,
-    ResetAutoBias,
     AhrsBeta,
     GyroMouseSensitivityX,
     GyroMouseSensitivityY,
     GyroStickSensitivityX,
     GyroStickSensitivityY,
     GyroStickReduction,
-    GyroStickSmoothing,
     StickDeadzoneLeft,
     StickDeadzoneRight,
     EnableGyro,
@@ -226,6 +222,7 @@ enum ConfigField {
     PowerOffInactivity,
     HomeLongPowerOff,
     EnableDiagnostics,
+    EnableDetailedGyroDiagnostics,
     ShowLog,
     DiagnosticsIntervalMs,
     Capture,
@@ -241,7 +238,6 @@ enum RowKind {
     Text,
     Mapping,
     Tabs,
-    Action,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -284,14 +280,6 @@ impl ConfigRow {
             kind: RowKind::Tabs,
         }
     }
-
-    const fn action(key: &'static str, field: ConfigField) -> Self {
-        Self {
-            key,
-            field,
-            kind: RowKind::Action,
-        }
-    }
 }
 
 /// 右侧 Config 面板的行定义；只列出已经接入运行时的 Pro 可用配置。
@@ -299,29 +287,26 @@ const CONFIG_ROWS: &[ConfigRow] = &[
     ConfigRow::text("IP 地址", ConfigField::DsuAddress),
     ConfigRow::text("端口", ConfigField::DsuPort),
     ConfigRow::boolean("DSU 手柄/体感数据", ConfigField::EnableDsu),
-    ConfigRow::boolean("交换 A/B", ConfigField::SwapAb),
-    ConfigRow::boolean("交换 X/Y", ConfigField::SwapXy),
     ConfigRow::boolean("虚拟 Xbox 手柄", ConfigField::EnableXboxOutput),
     ConfigRow::boolean("屏蔽原手柄", ConfigField::HidePhysicalController),
     ConfigRow::boolean("启用震动", ConfigField::EnableRumble),
     ConfigRow::text("震动低频", ConfigField::LowFreqRumble),
     ConfigRow::text("震动高频", ConfigField::HighFreqRumble),
+    ConfigRow::boolean("交换 A/B", ConfigField::SwapAb),
+    ConfigRow::boolean("交换 X/Y", ConfigField::SwapXy),
     ConfigRow::boolean("HOME 灯常亮", ConfigField::HomeLedOn),
     ConfigRow::boolean("玩家灯累计显示", ConfigField::UseIncrementalLights),
     ConfigRow::boolean("启用体感", ConfigField::EnableGyro),
+    ConfigRow::tabs("体感输出模式", ConfigField::GyroToJoyOrMouse),
     ConfigRow::boolean("体感融合姿态", ConfigField::UseFilteredImu),
-    ConfigRow::boolean("自动偏置补偿", ConfigField::AutoImuBias),
-    ConfigRow::action("重置自动补偿", ConfigField::ResetAutoBias),
-    ConfigRow::text("AHRS beta", ConfigField::AhrsBeta),
     ConfigRow::text("鼠标灵敏度X(px/rad)", ConfigField::GyroMouseSensitivityX),
     ConfigRow::text("鼠标灵敏度Y(px/rad)", ConfigField::GyroMouseSensitivityY),
-    ConfigRow::text("摇杆灵敏度X(/rad)", ConfigField::GyroStickSensitivityX),
-    ConfigRow::text("摇杆灵敏度Y(/rad)", ConfigField::GyroStickSensitivityY),
+    ConfigRow::text("摇杆灵敏度X(63.7=1x)", ConfigField::GyroStickSensitivityX),
+    ConfigRow::text("摇杆灵敏度Y(63.7=1x)", ConfigField::GyroStickSensitivityY),
     ConfigRow::text("摇杆缩减系数", ConfigField::GyroStickReduction),
-    ConfigRow::text("原始模式平滑(%)", ConfigField::GyroStickSmoothing),
     ConfigRow::text("左摇杆死区(0自动)", ConfigField::StickDeadzoneLeft),
     ConfigRow::text("右摇杆死区(0自动)", ConfigField::StickDeadzoneRight),
-    ConfigRow::tabs("体感输出模式", ConfigField::GyroToJoyOrMouse),
+    ConfigRow::text("AHRS beta", ConfigField::AhrsBeta),
     ConfigRow::mapping("Capture 键", ConfigField::Capture),
     ConfigRow::mapping("Home 键", ConfigField::Home),
     ConfigRow::mapping("重新居中", ConfigField::ResetMouse),
@@ -331,6 +316,10 @@ const CONFIG_ROWS: &[ConfigRow] = &[
     ConfigRow::text("无操作关机(分)", ConfigField::PowerOffInactivity),
     ConfigRow::boolean("长按 HOME 关机", ConfigField::HomeLongPowerOff),
     ConfigRow::boolean("启用诊断", ConfigField::EnableDiagnostics),
+    ConfigRow::boolean(
+        "高详细度体感记录",
+        ConfigField::EnableDetailedGyroDiagnostics,
+    ),
     ConfigRow::boolean("显示日志", ConfigField::ShowLog),
     ConfigRow::text("诊断间隔(ms)", ConfigField::DiagnosticsIntervalMs),
 ];
@@ -338,13 +327,13 @@ const CONFIG_ROWS: &[ConfigRow] = &[
 /// Header insertion points are row indexes (before that setting row).
 const CONFIG_SECTIONS: &[(usize, &str)] = &[
     (0, "DSU 数据服务"),
-    (3, "手柄输出"),
-    (7, "震动"),
-    (10, "玩家指示灯"),
-    (12, "体感"),
-    (26, "特殊按键映射"),
-    (31, "电源管理"),
-    (34, "诊断"),
+    (3, "虚拟手柄"),
+    (5, "震动"),
+    (10, "灯光"),
+    (12, "体感输出"),
+    (23, "特殊按键映射"),
+    (28, "电源管理"),
+    (31, "诊断"),
 ];
 
 /// Returns the label/control geometry for a configuration row. Most rows use
@@ -424,8 +413,6 @@ fn row_value(config: &Config, field: ConfigField) -> RowValue {
         ConfigField::HomeLedOn => RowValue::Bool(config.home_led_on),
         ConfigField::UseIncrementalLights => RowValue::Bool(config.use_incremental_lights),
         ConfigField::UseFilteredImu => RowValue::Bool(config.use_filtered_imu),
-        ConfigField::AutoImuBias => RowValue::Bool(config.auto_imu_bias),
-        ConfigField::ResetAutoBias => RowValue::Text("清除自动补偿".to_owned()),
         ConfigField::AhrsBeta => RowValue::Text(config.ahrs_beta.to_string()),
         ConfigField::GyroMouseSensitivityX => {
             RowValue::Text(config.gyro_mouse_sensitivity_x.to_string())
@@ -440,7 +427,6 @@ fn row_value(config: &Config, field: ConfigField) -> RowValue {
             RowValue::Text(config.gyro_stick_sensitivity_y.to_string())
         }
         ConfigField::GyroStickReduction => RowValue::Text(config.gyro_stick_reduction.to_string()),
-        ConfigField::GyroStickSmoothing => RowValue::Text(config.gyro_stick_smoothing.to_string()),
         ConfigField::StickDeadzoneLeft => RowValue::Text(config.stick_deadzone_left.to_string()),
         ConfigField::StickDeadzoneRight => RowValue::Text(config.stick_deadzone_right.to_string()),
         ConfigField::EnableGyro => RowValue::Bool(config.enable_gyro),
@@ -453,6 +439,9 @@ fn row_value(config: &Config, field: ConfigField) -> RowValue {
         ConfigField::PowerOffInactivity => RowValue::Text(config.power_off_inactivity.to_string()),
         ConfigField::HomeLongPowerOff => RowValue::Bool(config.home_long_power_off),
         ConfigField::EnableDiagnostics => RowValue::Bool(config.enable_diagnostics),
+        ConfigField::EnableDetailedGyroDiagnostics => {
+            RowValue::Bool(config.enable_detailed_gyro_diagnostics)
+        }
         ConfigField::ShowLog => RowValue::Bool(config.show_log),
         ConfigField::DiagnosticsIntervalMs => {
             RowValue::Text(config.diagnostics_interval_ms.to_string())
@@ -558,10 +547,6 @@ fn apply_row_values(base: &Config, values: &[(ConfigField, RowValue)]) -> Result
                 config.use_incremental_lights = *v;
             }
             (ConfigField::UseFilteredImu, RowValue::Bool(v)) => config.use_filtered_imu = *v,
-            (ConfigField::AutoImuBias, RowValue::Bool(v)) => config.auto_imu_bias = *v,
-            // Action buttons (e.g. reset auto bias) are handled by the main
-            // window command path rather than stored in the configuration.
-            (ConfigField::ResetAutoBias, RowValue::Text(_)) => {}
             (ConfigField::AhrsBeta, RowValue::Text(text)) => {
                 config.ahrs_beta = text
                     .trim()
@@ -598,12 +583,6 @@ fn apply_row_values(base: &Config, values: &[(ConfigField, RowValue)]) -> Result
                     .parse()
                     .map_err(|_| format!("摇杆缩减系数不是有效数值：{text:?}"))?;
             }
-            (ConfigField::GyroStickSmoothing, RowValue::Text(text)) => {
-                config.gyro_stick_smoothing = text
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("原始模式平滑百分比不是有效整数：{text:?}"))?;
-            }
             (ConfigField::StickDeadzoneLeft, RowValue::Text(text)) => {
                 config.stick_deadzone_left = text
                     .trim()
@@ -635,6 +614,9 @@ fn apply_row_values(base: &Config, values: &[(ConfigField, RowValue)]) -> Result
             }
             (ConfigField::HomeLongPowerOff, RowValue::Bool(v)) => config.home_long_power_off = *v,
             (ConfigField::EnableDiagnostics, RowValue::Bool(v)) => config.enable_diagnostics = *v,
+            (ConfigField::EnableDetailedGyroDiagnostics, RowValue::Bool(v)) => {
+                config.enable_detailed_gyro_diagnostics = *v
+            }
             (ConfigField::ShowLog, RowValue::Bool(v)) => config.show_log = *v,
             (ConfigField::DiagnosticsIntervalMs, RowValue::Text(text)) => {
                 config.diagnostics_interval_ms = text
@@ -1520,7 +1502,7 @@ unsafe fn init_table(
         let (class, ctl_style, ex_style) = match row.kind {
             RowKind::CheckBox => ("BUTTON", WS_TABSTOP | BS_OWNERDRAW as u32, 0),
             RowKind::Text => ("EDIT", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32, 0),
-            RowKind::Mapping | RowKind::Tabs | RowKind::Action => (
+            RowKind::Mapping | RowKind::Tabs => (
                 "BUTTON",
                 WS_TABSTOP
                     | if palette.is_some() {
@@ -1578,7 +1560,7 @@ unsafe fn init_table(
         match row.kind {
             RowKind::CheckBox => {}
             RowKind::Text => subclass_acrylic_child(value, CHILD_KIND_OPAQUE),
-            RowKind::Mapping | RowKind::Tabs | RowKind::Action => {
+            RowKind::Mapping | RowKind::Tabs => {
                 subclass_acrylic_child(value, CHILD_KIND_TRANSPARENT)
             }
         }
@@ -2215,7 +2197,6 @@ unsafe fn collect_row_values(state: &TableState) -> Vec<(ConfigField, RowValue)>
                     RowValue::Text(state.mappings[mapping_index(row.field).unwrap()].serialize())
                 }
                 RowKind::Tabs => RowValue::Text(get_window_text(handle)),
-                RowKind::Action => RowValue::Text(String::new()),
             };
             (row.field, value)
         })
@@ -2951,11 +2932,6 @@ unsafe extern "system" fn window_proc(
                     }) {
                         show_mapping_menu(state.table, row, lparam as HWND);
                     }
-                } else if CONFIG_ROWS.iter().enumerate().any(|(index, row)| {
-                    row.field == ConfigField::ResetAutoBias
-                        && ID_CONFIG_ROW_BASE + index * 2 + 1 == id
-                }) {
-                    let _ = state.commands.send(UiCommand::ResetAutoBias);
                 } else if id == ID_PASSIVE_SCAN {
                     let checked = !toggle_is_checked(state.passive_scan);
                     set_toggle_checked(state.passive_scan, checked);
@@ -3373,11 +3349,6 @@ unsafe fn refresh_config_table(table: HWND, config: &Config) {
                         std::ptr::null_mut(),
                         RDW_INVALIDATE | RDW_UPDATENOW,
                     );
-                }
-            }
-            RowKind::Action => {
-                if let RowValue::Text(text) = row_value(config, row.field) {
-                    SetWindowTextW(handle, wide(&text).as_ptr());
                 }
             }
         }
@@ -5946,6 +5917,27 @@ mod tests {
     }
 
     #[test]
+    fn config_section_headers_start_their_matching_categories() {
+        let expected = [
+            (0, ConfigField::DsuAddress),
+            (3, ConfigField::EnableXboxOutput),
+            (5, ConfigField::EnableRumble),
+            (10, ConfigField::HomeLedOn),
+            (12, ConfigField::EnableGyro),
+            (23, ConfigField::Capture),
+            (28, ConfigField::AutoPowerOff),
+            (31, ConfigField::EnableDiagnostics),
+        ];
+        assert_eq!(CONFIG_SECTIONS.len(), expected.len());
+        for ((section_index, _), (expected_index, expected_field)) in
+            CONFIG_SECTIONS.iter().zip(expected)
+        {
+            assert_eq!(*section_index, expected_index);
+            assert_eq!(CONFIG_ROWS[*section_index].field, expected_field);
+        }
+    }
+
+    #[test]
     fn config_panel_rows_round_trip_default_config() {
         let default = Config::default();
         let values = panel_values(&default);
@@ -5966,14 +5958,12 @@ mod tests {
         config.home_led_on = false;
         config.use_incremental_lights = false;
         config.use_filtered_imu = false;
-        config.auto_imu_bias = false;
         config.ahrs_beta = 0.25;
         config.gyro_mouse_sensitivity_x = 900;
         config.gyro_mouse_sensitivity_y = 600;
         config.gyro_output_mode = GyroOutputMode::RightStick;
         config.gyro_mouse_sensitivity_y = 600;
         config.enable_gyro = false;
-        config.gyro_stick_smoothing = 60;
         config.stick_deadzone_left = 150;
         config.stick_deadzone_right = 250;
         config.gyro_hold_toggle = false;

@@ -1,36 +1,15 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-struct SlotAutoBias {
-    mac: [u8; 6],
-    tracker: AutoBiasTracker,
-}
-
 type ImuBias = ([f32; 3], [f32; 3]);
 
 const ZERO_IMU_BIAS: ImuBias = ([0.0; 3], [0.0; 3]);
-
-fn add_bias_axis(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
-    std::array::from_fn(|axis| left[axis] + right[axis])
-}
-
-/// Total applied IMU bias = manual calibration + automatic drift correction
-/// (when automatic compensation is enabled).
-fn combined_imu_bias(manual: ImuBias, auto: ImuBias, auto_enabled: bool) -> ImuBias {
-    if auto_enabled {
-        (
-            add_bias_axis(manual.0, auto.0),
-            add_bias_axis(manual.1, auto.1),
-        )
-    } else {
-        manual
-    }
-}
 
 struct CalibrationSession {
     mac: [u8; 6],
@@ -86,7 +65,11 @@ fn load_imu_calibrations(path: &std::path::Path) -> HashMap<String, ([f32; 3], [
                     parts[5].parse(),
                     parts[6].parse(),
                 ) {
-                    result.insert(parts[0].to_owned(), ([gx, gy, gz], [ax, ay, az]));
+                    let gyro: [f32; 3] = [gx, gy, gz];
+                    let accel: [f32; 3] = [ax, ay, az];
+                    if gyro.iter().chain(&accel).all(|value| value.is_finite()) {
+                        result.insert(parts[0].to_owned(), (gyro, accel));
+                    }
                 }
             }
         }
@@ -113,7 +96,86 @@ fn save_imu_calibrations(
     std::fs::write(path, text)
 }
 
-use betterjoy::auto_bias::{AutoBiasTracker, GRAVITY_MPS2};
+fn append_gyro_diagnostic_row(
+    path: &std::path::Path,
+    timestamp_ms: u128,
+    mode: &str,
+    gyro_active: bool,
+    controller: &ControllerInfo,
+    diagnostics: &betterjoy::hid::ControllerDiagnostics,
+) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    if file.metadata()?.len() == 0 {
+        writeln!(
+            file,
+            "unix_ms,slot,connected,mode,gyro_active,reports,invalid,report_id,motion_timestamp_us,report_dt_us,report_dt_min_us,report_dt_avg_us,report_dt_max_us,gyro_x,gyro_y,gyro_z,q_w,q_x,q_y,q_z,left_x,left_y,right_x,right_y"
+        )?;
+    }
+    let state = &controller.state;
+    writeln!(
+        file,
+        "{timestamp_ms},{},{},{mode},{gyro_active},{},{},{},{},{},{},{},{},{:.6},{:.6},{:.6},{:.7},{:.7},{:.7},{:.7},{:.6},{:.6},{:.6},{:.6}",
+        controller.slot,
+        state.connected,
+        diagnostics.reports_received,
+        diagnostics.invalid_reports,
+        diagnostics.last_report_id.map_or_else(|| "".to_owned(), |id| id.to_string()),
+        state.motion_timestamp_us,
+        diagnostics.last_report_interval_us.map_or_else(|| "".to_owned(), |value| value.to_string()),
+        diagnostics.min_report_interval_us.map_or_else(|| "".to_owned(), |value| value.to_string()),
+        diagnostics.average_report_interval_us.map_or_else(|| "".to_owned(), |value| value.to_string()),
+        diagnostics.max_report_interval_us.map_or_else(|| "".to_owned(), |value| value.to_string()),
+        state.gyro[0], state.gyro[1], state.gyro[2],
+        state.orientation[0], state.orientation[1], state.orientation[2], state.orientation[3],
+        state.sticks[0][0], state.sticks[0][1], state.sticks[1][0], state.sticks[1][1],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_detailed_gyro_diagnostic_row(
+    path: &std::path::Path,
+    timestamp_ms: u128,
+    mode: &str,
+    gyro_active: bool,
+    config: &Config,
+    controller: &ControllerInfo,
+    raw_sticks: [[f32; 2]; 2],
+    diagnostics: &betterjoy::hid::ControllerDiagnostics,
+) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    if file.metadata()?.len() == 0 {
+        writeln!(
+            file,
+            "unix_ms,slot,report_seq,connected,report_id,mode,gyro_active,motion_timestamp_us,controller_dt_us,host_dt_us,gyro_x,gyro_y,gyro_z,accel_x,accel_y,accel_z,q_w,q_x,q_y,q_z,physical_left_x,physical_left_y,physical_right_x,physical_right_y,output_left_x,output_left_y,output_right_x,output_right_y,sensitivity_x,sensitivity_y,reduction,ahrs_beta"
+        )?;
+    }
+    let state = &controller.state;
+    writeln!(
+        file,
+        "{timestamp_ms},{},{},{},{},{mode},{gyro_active},{},{},{},{:.6},{:.6},{:.6},{:.5},{:.5},{:.5},{:.7},{:.7},{:.7},{:.7},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{:.5}",
+        controller.slot,
+        diagnostics.reports_received,
+        state.connected,
+        diagnostics.last_report_id.map_or_else(|| "".to_owned(), |id| id.to_string()),
+        state.motion_timestamp_us,
+        diagnostics.last_report_interval_us.map_or_else(|| "".to_owned(), |value| value.to_string()),
+        diagnostics.last_host_interval_us.map_or_else(|| "".to_owned(), |value| value.to_string()),
+        state.gyro[0], state.gyro[1], state.gyro[2],
+        state.accel[0], state.accel[1], state.accel[2],
+        state.orientation[0], state.orientation[1], state.orientation[2], state.orientation[3],
+        raw_sticks[0][0], raw_sticks[0][1], raw_sticks[1][0], raw_sticks[1][1],
+        state.sticks[0][0], state.sticks[0][1], state.sticks[1][0], state.sticks[1][1],
+        config.gyro_stick_sensitivity_x, config.gyro_stick_sensitivity_y,
+        config.gyro_stick_reduction, config.ahrs_beta,
+    )
+}
+
 use betterjoy::config::{Config, GyroOutputMode, MappingConfig};
 use betterjoy::controller::ControllerInfo;
 use betterjoy::dsu::{self, Subscription};
@@ -125,6 +187,7 @@ use betterjoy::main_window::{self, UiCommand, UiUpdate};
 use betterjoy::mouse::{GyroMouse, GyroStick, StickTarget};
 use betterjoy::report::Button;
 use betterjoy::xoutput::XboxOutput;
+const GRAVITY_MPS2: f32 = 9.80665;
 #[cfg(windows)]
 use std::sync::mpsc::{Receiver, Sender};
 
@@ -304,7 +367,6 @@ fn run_runtime(
         sensitivity_x: config.gyro_stick_sensitivity_x,
         sensitivity_y: config.gyro_stick_sensitivity_y,
         reduction: config.gyro_stick_reduction,
-        smoothing: config.gyro_stick_smoothing,
     };
     let mut keymaps: HashMap<u8, Keymap> = HashMap::new();
     let mut pending_key_events: VecDeque<KeymapEvent> = VecDeque::new();
@@ -322,11 +384,20 @@ fn run_runtime(
     let mut last_dsu_push = Instant::now() - Duration::from_millis(5);
     let calibration_path = config_path.with_file_name("imu-calibration.csv");
     let mut imu_calibrations = load_imu_calibrations(&calibration_path);
-    let auto_calibration_path = config_path.with_file_name("imu-auto-calibration.csv");
-    let mut auto_imu_bias = load_imu_calibrations(&auto_calibration_path);
-    let mut auto_bias_trackers: HashMap<u8, SlotAutoBias> = HashMap::new();
-    let mut auto_bias_dirty = false;
-    let mut last_auto_bias_save = Instant::now();
+    let gyro_diagnostics_path = config_path.with_file_name("gyro-diagnostics.csv");
+    let detailed_gyro_diagnostics_path =
+        config_path.with_file_name("gyro-diagnostics-detailed.csv");
+    let mut gyro_diagnostics_initialized = false;
+    if config.enable_diagnostics {
+        std::fs::write(&gyro_diagnostics_path, []).ok();
+        gyro_diagnostics_initialized = true;
+    }
+    let mut detailed_gyro_diagnostics_initialized = false;
+    if config.enable_detailed_gyro_diagnostics {
+        std::fs::write(&detailed_gyro_diagnostics_path, []).ok();
+        detailed_gyro_diagnostics_initialized = true;
+    }
+    let mut detailed_report_counts: HashMap<u8, u64> = HashMap::new();
     let mut calibration_session: Option<CalibrationSession> = None;
     loop {
         #[cfg(windows)]
@@ -359,50 +430,42 @@ fn run_runtime(
                             } else {
                                 "体感校准时请只连接一只手柄。"
                             };
-                            let _ = ui_updates
-                                .as_ref()
-                                .unwrap()
-                                .send(UiUpdate::Log(text.to_owned()));
+                            if let Some(updates) = &ui_updates {
+                                let _ = updates.send(UiUpdate::Log(text.to_owned()));
+                            }
                         } else {
-                            // Pause automatic learning while the manual
-                            // calibration takes its stationary sample.
-                            auto_bias_trackers.clear();
                             calibration_session =
                                 Some(CalibrationSession::new(connected[0].mac, Instant::now()));
-                            let _ = ui_updates.as_ref().unwrap().send(UiUpdate::Log(
-                                "请将手柄平放并保持静止；4 秒后开始采样。".to_owned(),
-                            ));
-                        }
-                    }
-                    UiCommand::ResetAutoBias => {
-                        auto_imu_bias.clear();
-                        auto_bias_trackers.clear();
-                        auto_bias_dirty = false;
-                        last_auto_bias_save = Instant::now();
-                        let save_result =
-                            save_imu_calibrations(&auto_calibration_path, &auto_imu_bias);
-                        let pads = manager.controllers();
-                        for pad in pads.iter().filter(|pad| pad.state.connected) {
-                            let manual = imu_calibrations
-                                .get(&mac_key(pad.mac))
-                                .copied()
-                                .unwrap_or(ZERO_IMU_BIAS);
-                            let _ = manager.update_imu_bias(pad.mac, manual.0, manual.1);
-                        }
-                        let text = match save_result {
-                            Ok(()) => "已清除所有手柄的自动偏置补偿；手动校准保持不变。".to_owned(),
-                            Err(error) => format!("自动偏置补偿已清除，但保存文件失败：{error}"),
-                        };
-                        eprintln!("{text}");
-                        if let Some(updates) = &ui_updates {
-                            let _ = updates.send(UiUpdate::Log(text));
+                            if let Some(updates) = &ui_updates {
+                                let _ = updates.send(UiUpdate::Log(
+                                    "请将手柄平放并保持静止；4 秒后开始采样。".to_owned(),
+                                ));
+                            }
                         }
                     }
                     UiCommand::ApplyConfig(updated) => {
-                        if auto_bias_dirty {
-                            let _ = save_imu_calibrations(&auto_calibration_path, &auto_imu_bias);
-                            auto_bias_dirty = false;
-                            last_auto_bias_save = Instant::now();
+                        if updated.enable_detailed_gyro_diagnostics
+                            && !config.enable_detailed_gyro_diagnostics
+                        {
+                            let _ = std::fs::write(&detailed_gyro_diagnostics_path, []);
+                            detailed_gyro_diagnostics_initialized = true;
+                            detailed_report_counts.clear();
+                            if let Some(updates) = &ui_updates {
+                                let _ = updates.send(UiUpdate::Log(format!(
+                                    "高详细度体感记录已开始：{}",
+                                    detailed_gyro_diagnostics_path.display()
+                                )));
+                            }
+                        }
+                        if updated.enable_diagnostics && !config.enable_diagnostics {
+                            let _ = std::fs::write(&gyro_diagnostics_path, []);
+                            gyro_diagnostics_initialized = true;
+                            if let Some(updates) = &ui_updates {
+                                let _ = updates.send(UiUpdate::Log(format!(
+                                    "体感诊断记录已开始：{}",
+                                    gyro_diagnostics_path.display()
+                                )));
+                            }
                         }
                         if updated.dsu_listen_address != config.dsu_listen_address
                             || updated.enable_dsu != config.enable_dsu
@@ -441,7 +504,6 @@ fn run_runtime(
                             sensitivity_x: config.gyro_stick_sensitivity_x,
                             sensitivity_y: config.gyro_stick_sensitivity_y,
                             reduction: config.gyro_stick_reduction,
-                            smoothing: config.gyro_stick_smoothing,
                         };
                         manager.set_use_filtered_imu(config.use_filtered_imu);
                         manager.set_stick_deadzones(
@@ -465,7 +527,6 @@ fn run_runtime(
                         gyro_mouse.reset();
                         gyro_stick.reset();
                         gyro_activation.reset();
-                        auto_bias_trackers.clear();
                         reset_mouse_was_down = false;
                         if let Some(updates) = &ui_updates {
                             let _ =
@@ -525,17 +586,12 @@ fn run_runtime(
         // and makes the mouse freeze periodically when no controller is
         // connected. New controllers are discovered on demand through the
         // window's device-arrival notifications and the "添加手柄" button.
-        // Apply the current total IMU bias (manual + enabled automatic
-        // correction) before polling so this loop's report already uses the
-        // latest bias. The smooth update keeps any fused orientation intact;
-        // manual calibration resets it explicitly.
+        // Apply per-controller manual IMU calibration before polling.
         let biased = manager.controllers();
         for pad in biased.iter().filter(|pad| pad.state.connected) {
             let key = mac_key(pad.mac);
             let manual = imu_calibrations.get(&key).copied().unwrap_or(ZERO_IMU_BIAS);
-            let auto = auto_imu_bias.get(&key).copied().unwrap_or(ZERO_IMU_BIAS);
-            let (gyro, accel) = combined_imu_bias(manual, auto, config.auto_imu_bias);
-            let _ = manager.update_imu_bias(pad.mac, gyro, accel);
+            let _ = manager.update_imu_bias(pad.mac, manual.0, manual.1);
         }
         for message in manager.poll(Duration::from_millis(1)) {
             eprintln!("{message}");
@@ -544,6 +600,11 @@ fn run_runtime(
             }
         }
         let mut controllers = manager.controllers();
+        let physical_sticks: HashMap<u8, [[f32; 2]; 2]> = controllers
+            .iter()
+            .filter(|pad| pad.state.connected)
+            .map(|pad| (pad.slot, pad.state.sticks))
+            .collect();
         let now = Instant::now();
         if let Some(session) = calibration_session.as_mut() {
             let pad = controllers
@@ -573,24 +634,15 @@ fn run_runtime(
                         }
                         let manual_prev =
                             imu_calibrations.get(&key).copied().unwrap_or(ZERO_IMU_BIAS);
-                        let auto_prev = auto_imu_bias.get(&key).copied().unwrap_or(ZERO_IMU_BIAS);
-                        let applied =
-                            combined_imu_bias(manual_prev, auto_prev, config.auto_imu_bias);
                         let gyro = std::array::from_fn(|axis| {
-                            applied.0[axis] + median(&mut session.gyro[axis])
+                            manual_prev.0[axis] + median(&mut session.gyro[axis])
                         });
                         let mut accel = std::array::from_fn(|axis| {
-                            applied.1[axis] + median(&mut session.accel[axis])
+                            manual_prev.1[axis] + median(&mut session.accel[axis])
                         });
                         accel[2] -= GRAVITY_MPS2;
                         let mac = session.mac;
                         imu_calibrations.insert(key.clone(), (gyro, accel));
-                        // Manual calibration establishes a fresh authoritative
-                        // baseline; clear automatic drift correction for this pad.
-                        auto_imu_bias.remove(&key);
-                        auto_bias_dirty = false;
-                        last_auto_bias_save = Instant::now();
-                        auto_bias_trackers.clear();
                         let _ = manager.set_imu_bias(mac, gyro, accel);
                         if let Err(error) =
                             save_imu_calibrations(&calibration_path, &imu_calibrations)
@@ -601,19 +653,9 @@ fn run_runtime(
                                 )));
                             }
                         }
-                        if let Err(error) =
-                            save_imu_calibrations(&auto_calibration_path, &auto_imu_bias)
-                        {
-                            if let Some(updates) = &ui_updates {
-                                let _ = updates.send(UiUpdate::Log(format!(
-                                    "自动补偿记录清除后保存失败：{error}"
-                                )));
-                            }
-                        }
                         if let Some(updates) = &ui_updates {
                             let _ = updates.send(UiUpdate::Log(
-                                "体感校准完成，已按手柄地址保存并立即生效；该手柄的自动偏置补偿已重置。"
-                                    .to_owned(),
+                                "体感校准完成，已按手柄地址保存并立即生效。".to_owned(),
                             ));
                         }
                         calibration_session = None;
@@ -625,102 +667,6 @@ fn run_runtime(
                     let _ = updates.send(UiUpdate::Log("校准中断：手柄已断开。".to_owned()));
                 }
             }
-        }
-        if config.auto_imu_bias && calibration_session.is_none() {
-            for pad in controllers.iter().filter(|pad| pad.state.connected) {
-                let entry = auto_bias_trackers
-                    .entry(pad.slot)
-                    .or_insert_with(|| SlotAutoBias {
-                        mac: pad.mac,
-                        tracker: AutoBiasTracker::new(),
-                    });
-                if entry.mac != pad.mac {
-                    entry.mac = pad.mac;
-                    entry.tracker.reset();
-                }
-                let Some(update) = entry.tracker.observe(&pad.state, now) else {
-                    continue;
-                };
-                let key = mac_key(pad.mac);
-                let auto = auto_imu_bias.entry(key.clone()).or_insert(ZERO_IMU_BIAS);
-                auto.0 = add_bias_axis(auto.0, update.gyro_delta);
-                if let Some(delta) = update.accel_delta {
-                    auto.1 = add_bias_axis(auto.1, delta);
-                }
-                let auto_total = *auto;
-                let manual = imu_calibrations.get(&key).copied().unwrap_or(ZERO_IMU_BIAS);
-                let (gyro, accel) = combined_imu_bias(manual, auto_total, true);
-                if update.initial {
-                    // The startup acquisition removes the integrated initial
-                    // bias error by starting the orientation filter fresh;
-                    // later drift corrections must not reset DSU attitude.
-                    let _ = manager.set_imu_bias(pad.mac, gyro, accel);
-                } else {
-                    let _ = manager.update_imu_bias(pad.mac, gyro, accel);
-                }
-                auto_bias_dirty = true;
-                if update.initial {
-                    let message = format!(
-                        "自动偏置补偿：slot={} 已完成初始校准，陀螺残差=({:.4},{:.4},{:.4})，累计自动偏置=({:.4},{:.4},{:.4} | {:.4},{:.4},{:.4})",
-                        pad.slot,
-                        update.gyro_delta[0],
-                        update.gyro_delta[1],
-                        update.gyro_delta[2],
-                        auto_total.0[0],
-                        auto_total.0[1],
-                        auto_total.0[2],
-                        auto_total.1[0],
-                        auto_total.1[1],
-                        auto_total.1[2],
-                    );
-                    eprintln!("{message}");
-                    if let Some(updates) = &ui_updates {
-                        let _ = updates.send(UiUpdate::Log(message));
-                    }
-                    match save_imu_calibrations(&auto_calibration_path, &auto_imu_bias) {
-                        Ok(()) => {
-                            auto_bias_dirty = false;
-                            last_auto_bias_save = now;
-                        }
-                        Err(error) => {
-                            let message = format!("自动偏置补偿已生效，但保存失败：{error}");
-                            eprintln!("{message}");
-                            if let Some(updates) = &ui_updates {
-                                let _ = updates.send(UiUpdate::Log(message));
-                            }
-                        }
-                    }
-                } else if update.is_significant() {
-                    let message = format!(
-                        "自动偏置补偿：slot={} 慢速更新漂移，累计自动偏置=({:.4},{:.4},{:.4} | {:.4},{:.4},{:.4})",
-                        pad.slot,
-                        auto_total.0[0],
-                        auto_total.0[1],
-                        auto_total.0[2],
-                        auto_total.1[0],
-                        auto_total.1[1],
-                        auto_total.1[2],
-                    );
-                    eprintln!("{message}");
-                    if let Some(updates) = &ui_updates {
-                        let _ = updates.send(UiUpdate::Log(message));
-                    }
-                }
-            }
-        } else {
-            auto_bias_trackers.clear();
-        }
-        auto_bias_trackers.retain(|slot, entry| {
-            controllers
-                .iter()
-                .any(|pad| pad.state.connected && pad.slot == *slot && pad.mac == entry.mac)
-        });
-        if auto_bias_dirty && last_auto_bias_save.elapsed() >= Duration::from_secs(10) {
-            if let Err(error) = save_imu_calibrations(&auto_calibration_path, &auto_imu_bias) {
-                eprintln!("保存自动偏置补偿失败：{error}");
-            }
-            auto_bias_dirty = false;
-            last_auto_bias_save = Instant::now();
         }
         for controller in controllers.iter().filter(|pad| pad.state.connected) {
             let slot = controller.slot;
@@ -790,6 +736,51 @@ fn run_runtime(
             }
         } else {
             gyro_stick.reset();
+        }
+        if config.enable_detailed_gyro_diagnostics {
+            if !detailed_gyro_diagnostics_initialized {
+                let _ = std::fs::write(&detailed_gyro_diagnostics_path, []);
+                detailed_gyro_diagnostics_initialized = true;
+            }
+            let timestamp_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let mode = if config.use_filtered_imu {
+                "fused"
+            } else {
+                "raw"
+            };
+            let diagnostics = manager.diagnostics();
+            for (controller, diagnostic) in controllers.iter().zip(diagnostics) {
+                if !controller.state.connected || controller.state.motion_timestamp_us == 0 {
+                    continue;
+                }
+                let last = detailed_report_counts
+                    .entry(controller.slot)
+                    .or_insert(u64::MAX);
+                if *last == controller.state.motion_timestamp_us {
+                    continue;
+                }
+                *last = controller.state.motion_timestamp_us;
+                let physical = physical_sticks
+                    .get(&controller.slot)
+                    .copied()
+                    .unwrap_or([[0.0; 2]; 2]);
+                if let Err(error) = append_detailed_gyro_diagnostic_row(
+                    &detailed_gyro_diagnostics_path,
+                    timestamp_ms,
+                    mode,
+                    gyro_active,
+                    &config,
+                    controller,
+                    physical,
+                    &diagnostic,
+                ) {
+                    eprintln!("高详细度体感诊断 CSV 写入失败：{error}");
+                    break;
+                }
+            }
         }
         #[cfg(windows)]
         if last_ui_update.elapsed() >= Duration::from_millis(250) {
@@ -870,22 +861,32 @@ fn run_runtime(
         if config.enable_diagnostics
             && last_diagnostics.elapsed() >= Duration::from_millis(config.diagnostics_interval_ms)
         {
+            if !gyro_diagnostics_initialized {
+                let _ = std::fs::write(&gyro_diagnostics_path, []);
+                gyro_diagnostics_initialized = true;
+            }
+            let timestamp_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let mode = if config.use_filtered_imu {
+                "fused"
+            } else {
+                "raw"
+            };
             for (controller, diagnostics) in controllers.iter().zip(manager.diagnostics()) {
-                let auto = if config.auto_imu_bias {
-                    auto_imu_bias
-                        .get(&mac_key(controller.mac))
-                        .copied()
-                        .unwrap_or(ZERO_IMU_BIAS)
-                } else {
-                    ZERO_IMU_BIAS
-                };
                 let line = format!(
-                    "诊断 slot={} connected={} reports={} invalid={} report_id={:?} buttons=0x{:05X} sticks={:?} gyro_active={} motion_us={} gyro=({:.2},{:.2},{:.2}) auto_bias=({:.4},{:.4},{:.4} | {:.4},{:.4},{:.4}) battery={}/4",
+                    "诊断 slot={} connected={} reports={} invalid={} report_id={:?} mode={} report_dt_us={:?} dt_range={:?}..{:?} dt_avg={:?} buttons=0x{:05X} sticks={:?} gyro_active={} motion_us={} gyro=({:.2},{:.2},{:.2}) battery={}/4",
                     controller.slot,
                     controller.state.connected,
                     diagnostics.reports_received,
                     diagnostics.invalid_reports,
                     diagnostics.last_report_id,
+                    mode,
+                    diagnostics.last_report_interval_us,
+                    diagnostics.min_report_interval_us,
+                    diagnostics.max_report_interval_us,
+                    diagnostics.average_report_interval_us,
                     controller.state.buttons,
                     controller.state.sticks,
                     gyro_active,
@@ -893,15 +894,19 @@ fn run_runtime(
                     controller.state.gyro[0],
                     controller.state.gyro[1],
                     controller.state.gyro[2],
-                    auto.0[0],
-                    auto.0[1],
-                    auto.0[2],
-                    auto.1[0],
-                    auto.1[1],
-                    auto.1[2],
                     controller.state.battery,
                 );
                 println!("{line}");
+                if let Err(error) = append_gyro_diagnostic_row(
+                    &gyro_diagnostics_path,
+                    timestamp_ms,
+                    mode,
+                    gyro_active,
+                    controller,
+                    &diagnostics,
+                ) {
+                    eprintln!("体感诊断 CSV 写入失败：{error}");
+                }
                 if let Some(updates) = &ui_updates {
                     let _ = updates.send(UiUpdate::Log(line));
                 }
@@ -1092,24 +1097,6 @@ mod tests {
     }
 
     #[test]
-    fn imu_calibration_uses_median_and_round_trips_by_mac() {
-        let manual = ([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]);
-        let auto = ([0.01, -0.02, 0.03], [-0.04, 0.05, -0.06]);
-        assert_eq!(combined_imu_bias(manual, auto, false), manual);
-        let total = combined_imu_bias(manual, auto, true);
-        for (actual, expected) in total.0.iter().zip([0.11, 0.18, 0.33]) {
-            assert!((actual - expected).abs() < 1e-6);
-        }
-        assert!((total.1[0] - 0.36).abs() < 1e-6);
-        assert!((total.1[1] - 0.55).abs() < 1e-6);
-        assert!((total.1[2] - 0.54).abs() < 1e-6);
-        let summed = add_bias_axis([0.1, 0.2, 0.3], [0.02, -0.03, 0.04]);
-        for (actual, expected) in summed.iter().zip([0.12, 0.17, 0.34]) {
-            assert!((actual - expected).abs() < 1e-6);
-        }
-    }
-
-    #[test]
     fn imu_calibration_round_trips_by_mac() {
         let mut samples = [9.0, 1.0, 3.0, 2.0];
         assert_eq!(median(&mut samples), 2.5);
@@ -1124,6 +1111,23 @@ mod tests {
         );
         save_imu_calibrations(&path, &values).unwrap();
         assert_eq!(load_imu_calibrations(&path), values);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn imu_calibration_loader_ignores_non_finite_values() {
+        let path = std::env::temp_dir().join(format!(
+            "betterjoy-imu-calibration-invalid-{}.csv",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "01:02:03:04:05:06,NaN,0,0,0,0,0\n02:03:04:05:06:07,0,0,inf,0,0,0\n03:04:05:06:07:08,0,0,0,0,0,0\n",
+        )
+        .unwrap();
+        let loaded = load_imu_calibrations(&path);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get("03:04:05:06:07:08"), Some(&([0.0; 3], [0.0; 3])));
         let _ = std::fs::remove_file(path);
     }
 

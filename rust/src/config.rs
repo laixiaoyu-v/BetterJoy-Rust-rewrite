@@ -5,6 +5,7 @@
 //! - `dsu_listen_address`：DSU 协议 UDP 监听地址（`IP:端口`，IPv6 写作 `[::1]:26760`），
 //!   端口不能为 0。
 //! - `enable_diagnostics`：是否启用周期性诊断（默认 false；关闭时不执行诊断）。
+//! - `enable_detailed_gyro_diagnostics`：是否逐份报告记录高详细度体感 CSV（独立于周期诊断，默认 false）。
 //! - `show_log`：是否显示主界面的日志框（默认 true；关闭时隐藏日志框）。
 //! - `diagnostics_interval_ms`：诊断日志输出间隔（毫秒），范围
 //!   [`MIN_DIAGNOSTICS_INTERVAL_MS`]..=[`MAX_DIAGNOSTICS_INTERVAL_MS`]。
@@ -26,17 +27,12 @@
 //! - `use_filtered_imu`：体感输出是否使用融合后的姿态（原版 `UseFilteredIMU`，默认 true；
 //!   false 时直接使用原始角速度）。
 //! - `gyro_stick_sensitivity_x`、`gyro_stick_sensitivity_y`、`gyro_stick_reduction`：
-//!   体感摇杆灵敏度与物理摇杆缩减系数（原版 `GyroStickSensitivityX/Y`、
-//!   `GyroStickReduction`，默认 40.0/10.0/1.5；灵敏度允许负值反转方向；
-//!   原始与融合模式统一按弧度计算，灵敏度单位为摇杆偏移量/弧度）。
+//!   体感摇杆相对增益与物理摇杆缩减系数（默认 40.0/10.0/1.5；约 63.66 对应
+//!   irori 1x，沿用原有数值尺度；灵敏度允许负值反转方向）。摇杆输出按
+//!   角速度相对 180°/s 满杆速度映射，报告之间保持最近一次采样结果。
 //! - `stick_deadzone_left`、`stick_deadzone_right`：物理摇杆径向死区覆盖值
 //!   （原始 12 位坐标，`0` 表示自动使用手柄出厂死区，缺省回退 200；最大
 //!   [`MAX_STICK_DEADZONE`]）。死区只作用于物理摇杆，不削减体感偏移。
-//! - `auto_imu_bias`：静止时自动学习并慢速补偿 IMU 偏置（默认 true）。连接后的
-//!   首次静止窗口约 1.2 秒，快速吸收初始残差；之后仅在连续静止约 3 秒后以
-//!   EMA 缓慢修正漂移。加速度计偏置仅在手柄平放时更新；手动「自动校准」仍可用，
-//!   会重新建立手动基准并清空自动补偿。自动补偿按手柄 MAC 保存到
-//!   `imu-auto-calibration.csv`。
 //! - `ahrs_beta`：Madgwick AHRS 的 beta 参数（原版 `AHRS_beta`，默认 0.05，范围
 //!   [`MIN_AHRS_BETA`]..=[`MAX_AHRS_BETA`]）。
 //! - `hide_physical_controller`：连接手柄后是否通过 HidHide 自动屏蔽实体手柄，
@@ -180,21 +176,10 @@ pub const MAX_GYRO_STICK_SENSITIVITY: f32 = 1000.0;
 pub const MIN_GYRO_STICK_REDUCTION: f32 = 0.1;
 /// 允许的最大体感摇杆缩减系数。
 pub const MAX_GYRO_STICK_REDUCTION: f32 = 10.0;
-/// 默认的原始模式体感摇杆 EMA 平滑百分比。
-///
-/// 原始模式依赖手柄报告间隔；轻度平滑可以降低不同蓝牙手柄之间的
-/// 报告节奏抖动。融合姿态模式不使用此值。
-pub const DEFAULT_GYRO_STICK_SMOOTHING: u8 = 30;
-/// 标记默认体感兼容行为已写入配置文件的 schema 版本。
-const GYRO_COMPATIBILITY_CONFIG_VERSION: u8 = 1;
-/// 允许的最大原始模式体感摇杆 EMA 平滑百分比。
-pub const MAX_GYRO_STICK_SMOOTHING: u8 = 95;
 /// 默认是否按住激活体感（原版 `GyroHoldToggle=true` 为按住，false 为切换）。
 pub const DEFAULT_GYRO_HOLD_TOGGLE: bool = true;
 /// 默认物理摇杆死区覆盖值（`0` 表示自动：优先使用手柄出厂死区，失败回退 200）。
 pub const DEFAULT_STICK_DEADZONE: u16 = 0;
-/// 默认是否启用静止 IMU 偏置自动补偿。
-pub const DEFAULT_AUTO_IMU_BIAS: bool = true;
 /// 允许的最大物理摇杆径向死区（原始 12 位坐标）。
 pub const MAX_STICK_DEADZONE: u16 = 1000;
 /// 允许的最小体感鼠标灵敏度（像素/弧度）。
@@ -363,6 +348,8 @@ pub struct Config {
     /// 是否启用周期性诊断（启用后按 `diagnostics_interval_ms` 生成诊断行并写入日志；
     /// 关闭时不执行诊断，默认 false）。
     pub enable_diagnostics: bool,
+    /// 是否逐手柄报告写入高详细度体感诊断 CSV（独立于周期性诊断，默认 false）。
+    pub enable_detailed_gyro_diagnostics: bool,
     /// 是否在主界面显示日志框（默认 true；关闭时隐藏日志框）。
     pub show_log: bool,
     /// 诊断日志输出间隔（毫秒），有效范围
@@ -403,16 +390,12 @@ pub struct Config {
     pub gyro_stick_sensitivity_y: f32,
     /// 体感摇杆物理范围缩减系数（原版 `GyroStickReduction`，默认 1.5）。
     pub gyro_stick_reduction: f32,
-    /// 原始 IMU 模式的摇杆轻度 EMA 平滑百分比（默认 30，0 关闭，最大 95；融合模式不使用）。
-    pub gyro_stick_smoothing: u8,
     /// 左摇杆物理径向死区覆盖值（原始 12 位坐标；0 表示自动使用出厂值）。
     pub stick_deadzone_left: u16,
     /// 右摇杆物理径向死区覆盖值（原始 12 位坐标；0 表示自动使用出厂值）。
     pub stick_deadzone_right: u16,
     /// 体感输出是否使用融合姿态（原版 `UseFilteredIMU`，默认 true）。
     pub use_filtered_imu: bool,
-    /// 是否启用静止偏置自动补偿与慢漂移自校准（默认 true）。
-    pub auto_imu_bias: bool,
     /// Madgwick AHRS beta（原版 `AHRS_beta`，默认 0.05）。
     pub ahrs_beta: f32,
     /// 是否通过 HidHide 自动屏蔽实体手柄（原版 `UseHIDG`，默认 false）。
@@ -446,6 +429,7 @@ impl Default for Config {
             enable_dsu: DEFAULT_ENABLE_DSU,
             diagnostics_interval_ms: DEFAULT_DIAGNOSTICS_INTERVAL_MS,
             enable_diagnostics: false,
+            enable_detailed_gyro_diagnostics: false,
             show_log: true,
             enable_xbox_output: DEFAULT_ENABLE_XBOX_OUTPUT,
             enable_rumble: DEFAULT_ENABLE_RUMBLE,
@@ -462,11 +446,9 @@ impl Default for Config {
             gyro_stick_sensitivity_x: DEFAULT_GYRO_STICK_SENSITIVITY_X,
             gyro_stick_sensitivity_y: DEFAULT_GYRO_STICK_SENSITIVITY_Y,
             gyro_stick_reduction: DEFAULT_GYRO_STICK_REDUCTION,
-            gyro_stick_smoothing: DEFAULT_GYRO_STICK_SMOOTHING,
             stick_deadzone_left: DEFAULT_STICK_DEADZONE,
             stick_deadzone_right: DEFAULT_STICK_DEADZONE,
             use_filtered_imu: DEFAULT_USE_FILTERED_IMU,
-            auto_imu_bias: DEFAULT_AUTO_IMU_BIAS,
             ahrs_beta: DEFAULT_AHRS_BETA,
             hide_physical_controller: DEFAULT_HIDE_PHYSICAL_CONTROLLER,
             home_led_on: DEFAULT_HOME_LED_ON,
@@ -533,10 +515,6 @@ pub enum ConfigError {
     },
     /// `gyro_stick_reduction` 超出允许范围或不是有限数值。
     GyroStickReductionOutOfRange(f32),
-    /// `gyro_stick_smoothing` 不是有效的非负整数。
-    InvalidGyroStickSmoothing(String),
-    /// `gyro_stick_smoothing` 超出允许范围。
-    GyroStickSmoothingOutOfRange(u8),
     /// 摇杆死区不是有效的非负整数。
     InvalidStickDeadzone {
         /// 配置键名（`stick_deadzone_left` 或 `_right`）。
@@ -646,14 +624,6 @@ impl fmt::Display for ConfigError {
                 f,
                 "gyro_stick_reduction={value} 超出允许范围 {MIN_GYRO_STICK_REDUCTION}..={MAX_GYRO_STICK_REDUCTION}"
             ),
-            Self::InvalidGyroStickSmoothing(value) => write!(
-                f,
-                "gyro_stick_smoothing 不是有效的整数：{value:?}（应为 0..={MAX_GYRO_STICK_SMOOTHING} 之间的整数百分比）"
-            ),
-            Self::GyroStickSmoothingOutOfRange(value) => write!(
-                f,
-                "gyro_stick_smoothing={value} 超出允许范围 0..={MAX_GYRO_STICK_SMOOTHING}"
-            ),
             Self::InvalidStickDeadzone { key, value } => write!(
                 f,
                 "{key} 不是有效的整数：{value:?}（应为 0..={MAX_STICK_DEADZONE} 之间的原始 12 位死区值，0 表示自动使用出厂死区）"
@@ -702,7 +672,6 @@ impl Config {
     /// 但已知键的值不合法或最终校验失败时返回错误。
     pub fn parse(input: &str) -> Result<Self, ConfigError> {
         let mut config = Self::default();
-        let mut has_gyro_compatibility_version = false;
         for raw_line in input.lines() {
             // 容忍 Windows 记事本写入的 UTF-8 BOM。
             let line = raw_line.trim_start_matches('\u{feff}').trim();
@@ -721,9 +690,6 @@ impl Config {
             let key = key.trim();
             let value = value.trim();
             match key {
-                "gyro_compatibility_version" => {
-                    has_gyro_compatibility_version = true;
-                }
                 "dsu_listen_address" => {
                     config.dsu_listen_address = value.to_owned();
                 }
@@ -738,6 +704,13 @@ impl Config {
                     config.enable_diagnostics =
                         parse_bool(value).ok_or_else(|| ConfigError::InvalidBoolean {
                             key: "enable_diagnostics",
+                            value: value.to_owned(),
+                        })?;
+                }
+                "enable_detailed_gyro_diagnostics" => {
+                    config.enable_detailed_gyro_diagnostics =
+                        parse_bool(value).ok_or_else(|| ConfigError::InvalidBoolean {
+                            key: "enable_detailed_gyro_diagnostics",
                             value: value.to_owned(),
                         })?;
                 }
@@ -844,9 +817,6 @@ impl Config {
                 "gyro_stick_reduction" => {
                     config.gyro_stick_reduction = parse_gyro_stick_reduction(value)?;
                 }
-                "gyro_stick_smoothing" => {
-                    config.gyro_stick_smoothing = parse_gyro_stick_smoothing(value)?;
-                }
                 "stick_deadzone_left" => {
                     config.stick_deadzone_left =
                         parse_stick_deadzone("stick_deadzone_left", value)?;
@@ -864,9 +834,6 @@ impl Config {
                             key: "use_filtered_imu",
                             value: value.to_owned(),
                         })?;
-                }
-                "auto_imu_bias" => {
-                    config.auto_imu_bias = parse_bool_option("auto_imu_bias", value)?;
                 }
                 "ahrs_beta" => {
                     config.ahrs_beta = parse_ahrs_beta(value)?;
@@ -898,17 +865,6 @@ impl Config {
                 // 未知键忽略，允许新版本配置文件被旧版本读取。
                 _ => {}
             }
-        }
-        // Older configurations explicitly stored the previous defaults
-        // (`use_filtered_imu=false`, `gyro_stick_smoothing=0`). Upgrade only
-        // unversioned copies of that exact pair; versioned configurations can
-        // intentionally keep raw mode and zero smoothing.
-        if !has_gyro_compatibility_version
-            && !config.use_filtered_imu
-            && config.gyro_stick_smoothing == 0
-        {
-            config.use_filtered_imu = true;
-            config.gyro_stick_smoothing = DEFAULT_GYRO_STICK_SMOOTHING;
         }
         config.validate()?;
         Ok(config)
@@ -965,11 +921,6 @@ impl Config {
         {
             return Err(ConfigError::GyroStickReductionOutOfRange(
                 self.gyro_stick_reduction,
-            ));
-        }
-        if self.gyro_stick_smoothing > MAX_GYRO_STICK_SMOOTHING {
-            return Err(ConfigError::GyroStickSmoothingOutOfRange(
-                self.gyro_stick_smoothing,
             ));
         }
         for (key, deadzone) in [
@@ -1036,6 +987,8 @@ dsu_listen_address={address}
 enable_dsu={enable_dsu}
 # 是否启用周期性诊断（启用后按诊断间隔写入日志；关闭时不执行诊断，默认 false）
 enable_diagnostics={enable_diagnostics}
+# 是否逐份手柄报告写入高详细度体感 CSV（独立于周期诊断；默认 false）
+enable_detailed_gyro_diagnostics={enable_detailed_gyro_diagnostics}
 # 是否显示主界面的日志框（默认 true；关闭时隐藏日志框）
 show_log={show_log}
 # 诊断日志输出间隔（毫秒，范围 {min}..={max}）
@@ -1064,21 +1017,16 @@ gyro_output_mode={gyro_mode}
 gyro_mouse_sensitivity_x={gyro_sensitivity_x}
 # 体感鼠标 Y 灵敏度（像素/弧度，范围 {gyro_min}..={gyro_max}，默认 {gyro_default_y}）
 gyro_mouse_sensitivity_y={gyro_sensitivity_y}
-# 体感摇杆 X/Y 灵敏度（摇杆偏移量/弧度，原始与融合模式统一按弧度计算；默认 40.0/10.0，允许负值反转）
+# 体感摇杆 X/Y 灵敏度（沿用旧融合模式尺度；约 63.66 对应 irori 1x；默认 40/10；负值反转）
 gyro_stick_sensitivity_x={gyro_stick_sensitivity_x}
 gyro_stick_sensitivity_y={gyro_stick_sensitivity_y}
 # 体感摇杆物理范围缩减系数（原版 GyroStickReduction，范围 {stick_reduction_min}..={stick_reduction_max}，默认 {stick_reduction_default}）
 gyro_stick_reduction={gyro_stick_reduction}
-# 原始 IMU 模式下摇杆体感的 EMA 平滑百分比（0=关闭，最大 95；融合姿态模式不使用）
-gyro_stick_smoothing={gyro_stick_smoothing}
-gyro_compatibility_version={gyro_compatibility_version}
 # 物理摇杆径向死区覆盖（原始 12 位坐标，范围 0..={stick_deadzone_max}；0=自动使用手柄出厂死区，缺省回退 200）
 stick_deadzone_left={stick_deadzone_left}
 stick_deadzone_right={stick_deadzone_right}
 # 体感输出是否使用融合姿态（原版 UseFilteredIMU，false 时直接使用原始角速度；默认 true）
 use_filtered_imu={use_filtered_imu}
-# 是否启用静止 IMU 偏置自动补偿（默认 true；连接后首次静止约 1.2 秒快速吸收初始残差，之后连续静止约 3 秒才慢速修正漂移；按 MAC 保存到 imu-auto-calibration.csv）
-auto_imu_bias={auto_imu_bias}
 # Madgwick AHRS beta（原版 AHRS_beta，范围 {beta_min}..={beta_max}，默认 {beta_default}）
 ahrs_beta={ahrs_beta}
 # 是否连接后自动通过 HidHide 屏蔽实体手柄，只保留虚拟 Xbox 手柄（原版 UseHIDG，默认 false；驱动由安装包内置，无需运行时 UAC）
@@ -1108,6 +1056,7 @@ gyro_hold_toggle={gyro_hold_toggle}
             address = self.dsu_listen_address,
             enable_dsu = self.enable_dsu,
             enable_diagnostics = self.enable_diagnostics,
+            enable_detailed_gyro_diagnostics = self.enable_detailed_gyro_diagnostics,
             show_log = self.show_log,
             min = MIN_DIAGNOSTICS_INTERVAL_MS,
             max = MAX_DIAGNOSTICS_INTERVAL_MS,
@@ -1135,8 +1084,6 @@ gyro_hold_toggle={gyro_hold_toggle}
             gyro_stick_sensitivity_x = self.gyro_stick_sensitivity_x,
             gyro_stick_sensitivity_y = self.gyro_stick_sensitivity_y,
             gyro_stick_reduction = self.gyro_stick_reduction,
-            gyro_stick_smoothing = self.gyro_stick_smoothing,
-            gyro_compatibility_version = GYRO_COMPATIBILITY_CONFIG_VERSION,
             stick_deadzone_max = MAX_STICK_DEADZONE,
             stick_deadzone_left = self.stick_deadzone_left,
             stick_deadzone_right = self.stick_deadzone_right,
@@ -1144,7 +1091,6 @@ gyro_hold_toggle={gyro_hold_toggle}
             stick_reduction_max = MAX_GYRO_STICK_REDUCTION,
             stick_reduction_default = DEFAULT_GYRO_STICK_REDUCTION,
             use_filtered_imu = self.use_filtered_imu,
-            auto_imu_bias = self.auto_imu_bias,
             beta_min = MIN_AHRS_BETA,
             beta_max = MAX_AHRS_BETA,
             beta_default = DEFAULT_AHRS_BETA,
@@ -1177,6 +1123,11 @@ impl fmt::Display for Config {
         writeln!(f, "dsu_listen_address={}", self.dsu_listen_address)?;
         writeln!(f, "enable_dsu={}", self.enable_dsu)?;
         writeln!(f, "enable_diagnostics={}", self.enable_diagnostics)?;
+        writeln!(
+            f,
+            "enable_detailed_gyro_diagnostics={}",
+            self.enable_detailed_gyro_diagnostics
+        )?;
         writeln!(f, "show_log={}", self.show_log)?;
         writeln!(
             f,
@@ -1214,16 +1165,9 @@ impl fmt::Display for Config {
             self.gyro_stick_sensitivity_y
         )?;
         writeln!(f, "gyro_stick_reduction={}", self.gyro_stick_reduction)?;
-        writeln!(f, "gyro_stick_smoothing={}", self.gyro_stick_smoothing)?;
-        writeln!(
-            f,
-            "gyro_compatibility_version={}",
-            GYRO_COMPATIBILITY_CONFIG_VERSION
-        )?;
         writeln!(f, "stick_deadzone_left={}", self.stick_deadzone_left)?;
         writeln!(f, "stick_deadzone_right={}", self.stick_deadzone_right)?;
         writeln!(f, "use_filtered_imu={}", self.use_filtered_imu)?;
-        writeln!(f, "auto_imu_bias={}", self.auto_imu_bias)?;
         writeln!(f, "ahrs_beta={}", self.ahrs_beta)?;
         writeln!(
             f,
@@ -1300,16 +1244,6 @@ fn parse_gyro_stick_reduction(value: &str) -> Result<f32, ConfigError> {
         || !(MIN_GYRO_STICK_REDUCTION..=MAX_GYRO_STICK_REDUCTION).contains(&parsed)
     {
         return Err(ConfigError::GyroStickReductionOutOfRange(parsed));
-    }
-    Ok(parsed)
-}
-
-fn parse_gyro_stick_smoothing(value: &str) -> Result<u8, ConfigError> {
-    let parsed = value
-        .parse::<u8>()
-        .map_err(|_| ConfigError::InvalidGyroStickSmoothing(value.to_owned()))?;
-    if parsed > MAX_GYRO_STICK_SMOOTHING {
-        return Err(ConfigError::GyroStickSmoothingOutOfRange(parsed));
     }
     Ok(parsed)
 }
@@ -1777,6 +1711,7 @@ garbage line without separator\r\n";
     #[test]
     fn diagnostics_switch_defaults_off_and_parses() {
         assert!(!Config::default().enable_diagnostics);
+        assert!(!Config::default().enable_detailed_gyro_diagnostics);
         assert!(
             Config::parse("enable_diagnostics=true")
                 .unwrap()
@@ -1788,6 +1723,17 @@ garbage line without separator\r\n";
                 .enable_diagnostics
         );
         assert!(Config::parse("enable_diagnostics=maybe").is_err());
+        assert!(
+            Config::parse("enable_detailed_gyro_diagnostics=true")
+                .unwrap()
+                .enable_detailed_gyro_diagnostics
+        );
+        assert!(
+            !Config::parse("enable_diagnostics=false\nenable_detailed_gyro_diagnostics=true")
+                .unwrap()
+                .enable_diagnostics
+        );
+        assert!(Config::parse("enable_detailed_gyro_diagnostics=maybe").is_err());
         assert!(Config::default().show_log);
         assert!(!Config::parse("show_log=false").unwrap().show_log);
         assert!(Config::parse("show_log=true").unwrap().show_log);
@@ -1814,6 +1760,7 @@ garbage line without separator\r\n";
             "dsu_listen_address=192.168.1.20:26761\n\
 enable_dsu=true\n\
 enable_diagnostics=false\n\
+enable_detailed_gyro_diagnostics=false\n\
 show_log=true\n\
 diagnostics_interval_ms=750\n\
 enable_xbox_output=false\n\
@@ -1831,12 +1778,9 @@ gyro_mouse_sensitivity_y=800\n\
 gyro_stick_sensitivity_x=40\n\
 gyro_stick_sensitivity_y=10\n\
 gyro_stick_reduction=1.5\n\
-gyro_stick_smoothing=30\n\
-gyro_compatibility_version=1\n\
 stick_deadzone_left=0\n\
 stick_deadzone_right=0\n\
 use_filtered_imu=true\n\
-auto_imu_bias=true\n\
 ahrs_beta=0.05\n\
 hide_physical_controller=false\n\
 home_led_on=true\n\
@@ -1872,6 +1816,7 @@ gyro_hold_toggle=true\n"
             "dsu_listen_address=",
             "enable_dsu=",
             "enable_diagnostics=",
+            "enable_detailed_gyro_diagnostics=",
             "show_log=",
             "diagnostics_interval_ms=",
             "enable_xbox_output=",
@@ -1885,12 +1830,10 @@ gyro_hold_toggle=true\n"
             "enable_gyro=",
             "gyro_output_mode=",
             "gyro_mouse_sensitivity_x=",
-            "gyro_stick_smoothing=",
             "stick_deadzone_left=",
             "stick_deadzone_right=",
             "gyro_hold_toggle=",
             "use_filtered_imu=",
-            "auto_imu_bias=",
             "ahrs_beta=",
             "capture=",
             "home=",
@@ -2410,41 +2353,15 @@ home_long_power_off=0
     }
 
     #[test]
-    fn gyro_stick_smoothing_and_hold_toggle_defaults_and_validation() {
+    fn gyro_hold_toggle_defaults_and_validation() {
         let default = Config::default();
-        assert_eq!(default.gyro_stick_smoothing, 30);
         assert!(default.gyro_hold_toggle);
-        let parsed = Config::parse("gyro_stick_smoothing=60\ngyro_hold_toggle=false\n").unwrap();
-        assert_eq!(parsed.gyro_stick_smoothing, 60);
+        let parsed = Config::parse("gyro_hold_toggle=false\n").unwrap();
         assert!(!parsed.gyro_hold_toggle);
-        assert!(matches!(
-            Config::parse("gyro_stick_smoothing=abc").unwrap_err(),
-            ConfigError::InvalidGyroStickSmoothing(_)
-        ));
-        for bad in ["96", "255"] {
-            assert_eq!(
-                Config::parse(&format!("gyro_stick_smoothing={bad}")).unwrap_err(),
-                ConfigError::GyroStickSmoothingOutOfRange(bad.parse().unwrap())
-            );
-        }
         assert!(matches!(
             Config::parse("gyro_hold_toggle=maybe").unwrap_err(),
             ConfigError::InvalidBoolean { .. }
         ));
-    }
-
-    #[test]
-    fn legacy_raw_gyro_defaults_are_upgraded_once() {
-        let legacy = Config::parse("use_filtered_imu=false\ngyro_stick_smoothing=0\n").unwrap();
-        assert!(legacy.use_filtered_imu);
-        assert_eq!(legacy.gyro_stick_smoothing, DEFAULT_GYRO_STICK_SMOOTHING);
-
-        let intentional_raw = Config::parse(
-            "gyro_compatibility_version=1\nuse_filtered_imu=false\ngyro_stick_smoothing=0\n",
-        )
-        .unwrap();
-        assert!(!intentional_raw.use_filtered_imu);
-        assert_eq!(intentional_raw.gyro_stick_smoothing, 0);
     }
 
     #[test]
@@ -2477,20 +2394,6 @@ home_long_power_off=0
         .validate()
         .unwrap_err();
         assert!(matches!(error, ConfigError::StickDeadzoneOutOfRange { .. }));
-    }
-
-    #[test]
-    fn auto_imu_bias_defaults_true_and_parses_boolean() {
-        assert!(Config::default().auto_imu_bias);
-        assert!(!Config::parse("auto_imu_bias=false").unwrap().auto_imu_bias);
-        assert!(Config::parse("auto_imu_bias=on").unwrap().auto_imu_bias);
-        assert!(matches!(
-            Config::parse("auto_imu_bias=maybe").unwrap_err(),
-            ConfigError::InvalidBoolean {
-                key: "auto_imu_bias",
-                ..
-            }
-        ));
     }
 
     #[test]
