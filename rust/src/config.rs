@@ -29,7 +29,7 @@
 //! - `gyro_stick_sensitivity_x`、`gyro_stick_sensitivity_y`、`gyro_stick_reduction`：
 //!   体感摇杆相对增益与物理摇杆缩减系数（默认 40.0/10.0/1.5；约 63.66 对应
 //!   irori 1x，沿用原有数值尺度；灵敏度允许负值反转方向）。摇杆输出按
-//!   角速度相对 180°/s 满杆速度映射，报告之间保持最近一次采样结果。
+//!   角速度相对 180°/s 满杆速度映射，并按报告间隔使用 80/20 基准 EMA。
 //! - `stick_deadzone_left`、`stick_deadzone_right`：物理摇杆径向死区覆盖值
 //!   （原始 12 位坐标，`0` 表示自动使用手柄出厂死区，缺省回退 200；最大
 //!   [`MAX_STICK_DEADZONE`]）。死区只作用于物理摇杆，不削减体感偏移。

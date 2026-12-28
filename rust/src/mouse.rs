@@ -15,6 +15,9 @@ const STICK_MAX_RATE_DPS: f32 = 180.0;
 /// Convert the prior fused 5 ms sensitivity scale to irori-style gain.
 /// A legacy value of about 63.66 corresponds to irori sensitivity 1.0.
 const STICK_SENSITIVITY_REFERENCE: f32 = 63.661_98;
+/// At 5 ms, retain 80% of the previous rate and take 20% of the new sample.
+const STICK_FILTER_PREVIOUS: f32 = 0.8;
+const STICK_FILTER_REFERENCE_INTERVAL_SECONDS: f32 = 0.005;
 /// Stop holding an old angular-rate sample after a missing-report gap.
 const STICK_RATE_STALE_AFTER: Duration = Duration::from_millis(30);
 const MAX_PIXELS_PER_FRAME: f32 = 200.0;
@@ -72,19 +75,17 @@ impl StickRateRuntime {
         }
     }
 
-    fn observe_report(
-        &mut self,
-        timestamp_us: u64,
-        sample_rate_dps: Option<[f32; 2]>,
-        now: Instant,
-    ) {
+    fn observe_report(&mut self, timestamp_us: u64, sample: Option<([f32; 2], f32)>, now: Instant) {
         if self.motion_timestamp_us == Some(timestamp_us) {
             return;
         }
         self.motion_timestamp_us = Some(timestamp_us);
         self.last_sample_at = now;
-        if let Some(rate_dps) = sample_rate_dps {
-            self.rate_dps = rate_dps;
+        if let Some((rate_dps, dt_seconds)) = sample {
+            let alpha = rate_filter_alpha(dt_seconds);
+            for (filtered, rate) in self.rate_dps.iter_mut().zip(rate_dps) {
+                *filtered += (rate - *filtered) * alpha;
+            }
         }
     }
 
@@ -94,6 +95,13 @@ impl StickRateRuntime {
         }
         self.rate_dps
     }
+}
+
+fn rate_filter_alpha(dt_seconds: f32) -> f32 {
+    if !dt_seconds.is_finite() || dt_seconds <= 0.0 {
+        return 0.0;
+    }
+    1.0 - STICK_FILTER_PREVIOUS.powf(dt_seconds / STICK_FILTER_REFERENCE_INTERVAL_SECONDS)
 }
 
 fn rate_to_stick_offset(rate_dps: f32, sensitivity: f32) -> f32 {
@@ -178,6 +186,18 @@ impl GyroStick {
                 .get(&slot)
                 .is_none_or(|state| state.motion_timestamp_us != Some(timestamp_us));
             let target_rate_dps = if needs_sample {
+                let sample_dt_seconds = self
+                    .rate
+                    .get(&slot)
+                    .and_then(|state| state.motion_timestamp_us)
+                    .map(|previous| {
+                        let previous = previous % MOTION_TIMESTAMP_WRAP_US;
+                        let current = timestamp_us % MOTION_TIMESTAMP_WRAP_US;
+                        (current + MOTION_TIMESTAMP_WRAP_US - previous) % MOTION_TIMESTAMP_WRAP_US
+                    })
+                    .filter(|dt_us| *dt_us > 0 && *dt_us <= MAX_MOTION_DT_US)
+                    .map(|dt_us| dt_us as f32 / 1_000_000.0)
+                    .unwrap_or(STICK_FILTER_REFERENCE_INTERVAL_SECONDS);
                 let rate = if use_filtered_imu {
                     self.tracker
                         .sample_rate(slot, controller.state.orientation, timestamp_us)
@@ -185,7 +205,10 @@ impl GyroStick {
                 } else {
                     self.raw_sample(controller)
                 };
-                Some(rate.unwrap_or([0.0; 2]).map(f32::to_degrees))
+                Some((
+                    rate.unwrap_or([0.0; 2]).map(f32::to_degrees),
+                    sample_dt_seconds,
+                ))
             } else {
                 None
             };
@@ -650,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_stick_mapping_is_independent_of_report_interval_for_equal_rate() {
+    fn raw_stick_filter_uses_actual_report_interval() {
         let mut fast = motion_controller(0, 5_000, [0.0, 0.0, 1.0]);
         let mut slow = motion_controller(1, 5_000, [0.0, 0.0, 1.0]);
         fast.state.sticks = [[0.5, 0.5]; 2];
@@ -670,32 +693,30 @@ mod tests {
         let rate = 1.0_f32.to_degrees();
         let base =
             rate / STICK_MAX_RATE_DPS * (options.sensitivity_x / STICK_SENSITIVITY_REFERENCE) / 2.0;
-        let expected_x = 0.5 - base;
-        let fast_x = expected_x;
-        let slow_x = expected_x;
+        let fast_x = 0.5 - base * rate_filter_alpha(0.015);
+        let slow_x = 0.5 - base * rate_filter_alpha(0.030);
         assert!((controllers[0].state.sticks[1][0] - fast_x).abs() < 1e-6);
         assert!((controllers[1].state.sticks[1][0] - slow_x).abs() < 1e-6);
-        assert!(
-            (controllers[0].state.sticks[1][0] - controllers[1].state.sticks[1][0]).abs() < 1e-6
-        );
+        assert!(controllers[1].state.sticks[1][0] < controllers[0].state.sticks[1][0]);
     }
 
     #[test]
     fn angular_rate_sample_is_held_between_reports_and_cleared_when_stale() {
         let start = Instant::now();
         let mut runtime = StickRateRuntime::new(start);
-        runtime.observe_report(5_000, Some([90.0, -45.0]), start);
+        runtime.observe_report(5_000, Some(([90.0, -45.0], 0.005)), start);
         let first = runtime.tick(start + Duration::from_millis(1));
-        assert_eq!(first, [90.0, -45.0]);
+        assert!((first[0] - 18.0).abs() < 1e-5 && (first[1] + 9.0).abs() < 1e-5);
         assert_eq!(runtime.tick(start + Duration::from_millis(2)), first);
 
         runtime.observe_report(
             15_000,
-            Some([90.0, -45.0]),
+            Some(([90.0, -45.0], 0.010)),
             start + Duration::from_millis(10),
         );
         let second = runtime.tick(start + Duration::from_millis(11));
-        assert_eq!(second, [90.0, -45.0]);
+        assert!((second[0] - 43.92).abs() < 1e-5);
+        assert!((second[1] + 21.96).abs() < 1e-5);
 
         let stale = runtime.tick(start + Duration::from_millis(50));
         assert_eq!(stale, [0.0, 0.0]);
@@ -920,8 +941,9 @@ mod tests {
         // Raw angular velocity drives the selected stick's two axes.
         assert!((controller.state.sticks[0][0] - 0.5).abs() < 1e-6);
         assert!((controller.state.sticks[0][1] - 0.5).abs() < 1e-6);
-        let rate_x = -4.0_f32.to_degrees();
-        let rate_y = 2.0_f32.to_degrees();
+        let alpha = rate_filter_alpha(0.015);
+        let rate_x = -4.0_f32.to_degrees() * alpha;
+        let rate_y = 2.0_f32.to_degrees() * alpha;
         let expected_x = (0.5
             + (rate_x / STICK_MAX_RATE_DPS
                 * (GyroStickOptions::default().sensitivity_x / STICK_SENSITIVITY_REFERENCE))
@@ -954,7 +976,7 @@ mod tests {
             GyroStickOptions::default(),
         );
         let expected_x = (((0.5 / 1.5)
-            - 4.0_f32.to_degrees() / STICK_MAX_RATE_DPS
+            - 4.0_f32.to_degrees() * rate_filter_alpha(0.015) / STICK_MAX_RATE_DPS
                 * (GyroStickOptions::default().sensitivity_x / STICK_SENSITIVITY_REFERENCE))
             .clamp(-1.0, 1.0)
             + 1.0)
@@ -987,7 +1009,7 @@ mod tests {
             false,
             options,
         );
-        let filtered_rate = 0.5_f32.to_degrees();
+        let filtered_rate = 0.5_f32.to_degrees() * rate_filter_alpha(0.015);
         let offset = filtered_rate / STICK_MAX_RATE_DPS * (3.3 / STICK_SENSITIVITY_REFERENCE);
         let expected_x = 0.5 - offset / 2.0;
         let expected_y = 0.5 + offset / 2.0;
@@ -1043,7 +1065,7 @@ mod tests {
             options,
             start + Duration::from_millis(20),
         );
-        let filtered_rate = (0.02_f32 / 0.015).to_degrees();
+        let filtered_rate = (0.02_f32 / 0.015).to_degrees() * rate_filter_alpha(0.015);
         let expected = 0.5
             - (filtered_rate / STICK_MAX_RATE_DPS
                 * (options.sensitivity_x / STICK_SENSITIVITY_REFERENCE))
@@ -1090,7 +1112,12 @@ mod tests {
         );
         let rate = 1.0_f32.to_degrees();
         let expected = 0.5
-            - (rate / STICK_MAX_RATE_DPS * (options.sensitivity_x / STICK_SENSITIVITY_REFERENCE))
+            - (rate * rate_filter_alpha(0.005) / STICK_MAX_RATE_DPS
+                * (options.sensitivity_x / STICK_SENSITIVITY_REFERENCE))
+                / 2.0;
+        let expected_slow = 0.5
+            - (rate * rate_filter_alpha(0.015) / STICK_MAX_RATE_DPS
+                * (options.sensitivity_x / STICK_SENSITIVITY_REFERENCE))
                 / 2.0;
         assert!(
             (controllers[0].state.sticks[1][0] - expected).abs() < 5e-5,
@@ -1098,8 +1125,8 @@ mod tests {
             controllers[0].state.sticks[1][0]
         );
         assert!(
-            (controllers[1].state.sticks[1][0] - expected).abs() < 5e-5,
-            "actual={} expected={expected}",
+            (controllers[1].state.sticks[1][0] - expected_slow).abs() < 5e-5,
+            "actual={} expected={expected_slow}",
             controllers[1].state.sticks[1][0]
         );
     }
@@ -1131,7 +1158,7 @@ mod tests {
             options,
             start + Duration::from_millis(20),
         );
-        let rate = (0.05_f32 / 0.010).to_degrees();
+        let rate = (0.05_f32 / 0.010).to_degrees() * rate_filter_alpha(0.010);
         let expected_x = 0.5
             - (rate / STICK_MAX_RATE_DPS * (options.sensitivity_x / STICK_SENSITIVITY_REFERENCE))
                 / 2.0;
@@ -1165,8 +1192,8 @@ mod tests {
             start + Duration::from_millis(20),
         );
         assert_eq!(controller.state.sticks[1], [0.5, 0.5]);
-        // yaw delta 0.1 rad * 40 = -4.0 saturates left; pitch stays central.
-        assert_eq!(controller.state.sticks[0][0], 0.0);
+        // The 5 ms report applies 20% of the yaw rate; pitch stays central.
+        assert!((controller.state.sticks[0][0] - 0.1).abs() < 1e-5);
         assert!((controller.state.sticks[0][1] - 0.5).abs() < 1e-6);
     }
 
