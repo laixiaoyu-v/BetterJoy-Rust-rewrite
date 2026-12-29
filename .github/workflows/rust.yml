@@ -35,13 +35,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+        run: cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 
       - name: Run tests
-        run: cargo test --all-targets --target x86_64-pc-windows-msvc
+        run: cargo test --locked --all-targets --target x86_64-pc-windows-msvc
 
       - name: Build release binary
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
 
       - name: Stage Windows x64 zip package
         shell: pwsh
@@ -69,57 +69,12 @@ jobs:
           Copy-Item -LiteralPath (Join-Path $workspace 'rust\README.md') -Destination (Join-Path $stagingDir 'README.md')
           Copy-Item -LiteralPath (Join-Path $workspace 'LICENSE') -Destination (Join-Path $stagingDir 'LICENSE')
 
-          $sampleConfig = @'
-          # BetterJoyR 默认配置样例（betterjoy.toml）
-          #
-          # 格式：UTF-8 的 key=value 文本（每行一个键，不是 TOML 分段语法）。
-          # 空行、以 # 开头的注释、行内 # 注释、未知键以及不含 = 的行会被忽略；
-          # 缺失的键使用默认值，重复键以最后一个合法值为准。
-
-          dsu_listen_address=127.0.0.1:26760
-          enable_dsu=true
-          enable_diagnostics=false
-          show_log=true
-          diagnostics_interval_ms=2000
-          enable_xbox_output=true
-          enable_rumble=true
-          low_freq_rumble=40
-          high_freq_rumble=120
-          swap_ab=false
-          swap_xy=false
-          passive_scan=true
-          start_in_tray=false
-          enable_gyro=true
-          gyro_output_mode=joy_right
-          # 以下为 v0.3.0 新增或调整的体感/摇杆配置
-          # 体感鼠标灵敏度：像素/弧度；摇杆灵敏度约 63.66 对应 irori 的 1x
-          # 摇杆预设：柔和 40/10、标准 80/20、灵敏 160/40；旧版原始模式 6/6 约等于 344/344
-          gyro_mouse_sensitivity_x=1200
-          gyro_mouse_sensitivity_y=800
-          gyro_stick_sensitivity_x=40
-          gyro_stick_sensitivity_y=10
-          gyro_stick_reduction=1.5
-          # 物理摇杆径向死区覆盖（原始 12 位坐标，0=自动使用出厂值/回退 200，最大 1000）
-          stick_deadzone_left=0
-          stick_deadzone_right=0
-          # 是否使用融合姿态（false 时跳过 AHRS，原始角速度按真实间隔归一化并映射到固定参考周期）
-          use_filtered_imu=true
-          ahrs_beta=0.05
-          hide_physical_controller=false
-          home_led_on=true
-          use_incremental_lights=true
-          auto_power_off=false
-          power_off_inactivity=-1
-          home_long_power_off=true
-          # 特殊键映射：0=禁用；key_<虚拟键码>；mse_<WindowsInput鼠标按钮号>；joy_<目标位0..31>
-          capture=0
-          home=0
-          reset_mouse=0
-          active_gyro=0
-          gyro_hold_toggle=true
-          '@
-          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-          [System.IO.File]::WriteAllText((Join-Path $stagingDir 'betterjoy.toml'), $sampleConfig + "`n", $utf8NoBom)
+          $sample = Join-Path $stagingDir 'betterjoy.toml'
+          $generator = Start-Process -FilePath $binaryPath -ArgumentList @('--write-default-config', "`"$sample`"") -Wait -PassThru
+          if ($generator.ExitCode -ne 0 -or !(Test-Path -LiteralPath $sample)) { throw 'Default config generation failed' }
+          foreach ($key in 'gyro_stick_gain_x', 'gyro_stick_gain_y', 'output_deadzone_left', 'output_deadzone_right') {
+            if (!(Select-String -LiteralPath $sample -Pattern "^$key=" -Quiet)) { throw "Missing default: $key" }
+          }
 
           Compress-Archive -Path (Join-Path $stagingDir '*') -DestinationPath $zipPath -CompressionLevel Optimal
           Get-ChildItem -LiteralPath $stagingDir | Format-Table Name, Length -AutoSize
@@ -232,59 +187,8 @@ jobs:
           $exe = Join-Path $workspace 'rust\target\x86_64-pc-windows-msvc\release\betterjoy.exe'
           $zip = Join-Path $workspace 'rust\target\package\betterjoy-rust-windows-x64.zip'
           $installer = Join-Path $workspace 'rust\target\package\betterjoy-rust-windows-x64-setup.exe'
-          $notesPath = Join-Path $env:RUNNER_TEMP 'betterjoy-release-notes.md'
-          $notes = @'
-          # BetterJoyR
-
-          Windows x64 版本，使用原生 Win32 界面（不依赖外部 GUI 框架）。
-
-          ## v0.3.1 更新
-
-          - **更适配不同手柄**：默认使用融合姿态 `use_filtered_imu=true`，推荐保留开启以降低不同手柄/蓝牙上报节奏差异对体感连贯性的影响
-          - **详细说明**：README 增加不同手柄/蓝牙报告节奏与原始模式的兼容性说明
-
-          ## v0.3.0 更新
-
-          - **体感鼠标修复与统一单位**：修复原始模式灵敏度少乘 500 倍的问题，修正 X/Y 方向；原始与融合模式统一为「弧度 × 灵敏度」，单位像素/弧度（范围 50..=2000，默认 1200/800）；角速度死区 0.04 rad/s 按实际报告间隔换算
-          - **体感摇杆修复与单位统一**：修正 X 轴方向，原始与融合模式统一按「弧度 × 灵敏度」计算（范围 -1000..=1000，默认 40/10；旧版 raw 6/6 约等于 344/344；预设柔和 40/10、标准 80/20、灵敏 160/40）；界面补充单位标签
-          - **体感融合优化**：每份 0x30 报告解析并积分全部 3 组 5 ms IMU 样本；使用四元数局部增量替代欧拉角差，修复大倾角/侧握串轴；关闭融合时跳过 AHRS 更新；切换配置/模式时重置体感基线与激活状态
-          - **体感总开关与激活方式**：新增 `enable_gyro` 总开关与 `gyro_hold_toggle`（默认按住激活，false 为按一下切换）；Capture/Home/重新居中/激活体感四个特殊按键默认全部未配置，映射菜单支持「未配置」
-          - **物理摇杆死区**：读取手柄出厂径向死区（0x6086/0x6098，异常回退 200），采用缩放径向死区（死区内归零、死区外重新铺满 ±1，无边缘跳变）；新增 `stick_deadzone_left/right` 覆盖项（0=自动，1..=1000）
-
-          ## 发布文件
-
-          - `betterjoy.exe`：独立可执行文件
-          - `betterjoy-rust-windows-x64.zip`：包含 EXE、示例 `betterjoy.toml`、`README.md` 和 `LICENSE`
-          - `betterjoy-rust-windows-x64-setup.exe`：Inno Setup 安装程序
-
-          ## 主要功能
-
-          - Nintendo Switch Pro Controller HID 接入，按键/摇杆/电量/IMU 解码
-          - ViGEmBus Xbox 360 虚拟手柄输出与震动回传
-          - DSU/Cemuhook UDP 体感服务
-          - 体感输出模式（关闭 / 鼠标 / 左摇杆 / 右摇杆）、原始/融合模式、灵敏度、物理摇杆死区、手动 IMU 校准与特殊按键映射
-          - 原生 Win32 中文主界面、DWM Acrylic 外观、配置方案管理
-          - `betterjoy.toml` 配置与安装包
-
-          ## 使用说明
-
-          虚拟 Xbox 手柄需要安装 ViGEmBus；HidHide 自动屏蔽默认关闭，安装包内置 HidHide 驱动（可选组件），开启后需重新插拔手柄生效。详细说明、配置项和当前限制见包内 `README.md`。
-          '@
-          [System.IO.File]::WriteAllText($notesPath, $notes, [System.Text.UTF8Encoding]::new($false))
-
-          $hasRelease = $false
-          try {
-            gh release view $tag --repo $repo --json tagName 2>$null | Out-Null
-            $hasRelease = ($LASTEXITCODE -eq 0)
-          } catch {
-            $hasRelease = $false
-          }
-          if ($hasRelease) {
-            gh release upload $tag $exe $zip $installer --clobber --repo $repo
-            if ($LASTEXITCODE -ne 0) { throw "GitHub Release asset upload failed: $LASTEXITCODE" }
-            gh release edit $tag --title "BetterJoyR $tag" --notes-file $notesPath --repo $repo
-            if ($LASTEXITCODE -ne 0) { throw "GitHub Release update failed: $LASTEXITCODE" }
-          } else {
-            gh release create $tag $exe $zip $installer --title "BetterJoyR $tag" --notes-file $notesPath --repo $repo
-            if ($LASTEXITCODE -ne 0) { throw "GitHub Release creation failed: $LASTEXITCODE" }
-          }
+          $notesPath = Join-Path $workspace 'RELEASE.md'
+          $version = (Get-Content -LiteralPath (Join-Path $workspace 'rust/Cargo.toml') | Select-String '^version = "(.+)"$').Matches[0].Groups[1].Value
+          if ($tag -ne "v$version") { throw 'Tag does not match Cargo version' }
+          gh release create $tag $exe $zip $installer --verify-tag --title "BetterJoyR $tag" --notes-file $notesPath --repo $repo
+          if ($LASTEXITCODE -ne 0) { throw "GitHub Release creation failed: $LASTEXITCODE" }

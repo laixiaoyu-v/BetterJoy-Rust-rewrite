@@ -118,6 +118,7 @@ struct VirtualPad<P> {
     slot: u8,
     target: P,
     last_report: Option<XGamepad>,
+    submitted_at: Option<Instant>,
     /// Set while updates fail with `TargetNotReady`; a target that stays not
     /// ready beyond `RETRY_INTERVAL` is assumed stale and rebuilt.
     not_ready_since: Option<Instant>,
@@ -137,6 +138,13 @@ impl Default for XboxOutput {
 }
 
 impl XboxOutput {
+    /// Successful, changed reports in the most recent update only.
+    pub fn submissions(&self) -> impl Iterator<Item = (u8, Instant)> + '_ {
+        self.engine
+            .pads
+            .iter()
+            .filter_map(|pad| Some((pad.slot, pad.submitted_at?)))
+    }
     pub fn update(&mut self, controllers: &[ControllerInfo]) -> Vec<String> {
         self.engine.update_at(controllers, Instant::now())
     }
@@ -194,6 +202,9 @@ impl<B: VirtualPadBackend> OutputEngine<B> {
             }
             keep
         });
+        for pad in &mut self.pads {
+            pad.submitted_at = None;
+        }
 
         let mut failed_slots = Vec::new();
         for controller in controllers.iter().filter(|pad| pad.state.connected) {
@@ -208,6 +219,7 @@ impl<B: VirtualPadBackend> OutputEngine<B> {
                             slot,
                             target,
                             last_report: None,
+                            submitted_at: None,
                             not_ready_since: None,
                         });
                         self.retry_after = None;
@@ -232,6 +244,7 @@ impl<B: VirtualPadBackend> OutputEngine<B> {
             }
             match pad.target.update(&report) {
                 Ok(()) => {
+                    pad.submitted_at = Some(Instant::now());
                     pad.last_report = Some(report);
                     pad.not_ready_since = None;
                 }
@@ -277,6 +290,40 @@ impl<B: VirtualPadBackend> OutputEngine<B> {
             }
         }
         messages
+    }
+}
+
+/// Final-output deadzone compensation ignores inputs below this normalized
+/// radius so stationary gyro noise cannot be pushed across a game deadzone.
+pub const OUTPUT_DEADZONE_ENGAGE: f32 = 0.01;
+
+/// Apply optional radial deadzone compensation to final virtual-pad sticks.
+///
+/// `deadzones` holds the configured game deadzone radius for the left and right
+/// stick (`0` disables compensation). The transform runs after physical-stick
+/// deadzone handling and gyro addition, on the signed `[-1, 1]` stick vector:
+/// magnitudes in `(OUTPUT_DEADZONE_ENGAGE, 1)` are mapped to
+/// `d + (1 - d) * magnitude` without changing direction, so a game subtracting
+/// `d` recovers the original magnitude. Magnitudes at or beyond full travel are
+/// left untouched, preserving the existing square-corner range.
+pub fn apply_output_deadzone(sticks: &mut [[f32; 2]; 2], deadzones: [f32; 2]) {
+    for (stick, deadzone) in sticks.iter_mut().zip(deadzones) {
+        if !deadzone.is_finite() || deadzone <= 0.0 {
+            continue;
+        }
+        let deadzone = deadzone.min(0.8);
+        let x = stick[0] * 2.0 - 1.0;
+        let y = stick[1] * 2.0 - 1.0;
+        let magnitude = x.hypot(y);
+        if !magnitude.is_finite() || magnitude <= OUTPUT_DEADZONE_ENGAGE {
+            *stick = [0.5, 0.5];
+            continue;
+        }
+        if magnitude >= 1.0 {
+            continue;
+        }
+        let scale = (deadzone + (1.0 - deadzone) * magnitude) / magnitude;
+        *stick = [((x * scale) + 1.0) * 0.5, ((y * scale) + 1.0) * 0.5];
     }
 }
 
@@ -337,6 +384,38 @@ fn signed_axis_to_i16(value: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_deadzone_compensation_is_radial_and_disabled_at_zero() {
+        let original = [[0.525, 0.5], [1.0, 1.0]];
+        let mut disabled = original;
+        apply_output_deadzone(&mut disabled, [0.0, 0.0]);
+        assert_eq!(disabled, original);
+
+        let mut sticks = [[0.5, 0.5], [0.525, 0.5]];
+        apply_output_deadzone(&mut sticks, [0.0, 0.2]);
+        assert_eq!(sticks[0], [0.5, 0.5]);
+        assert!((sticks[1][0] - 0.62).abs() < 1e-6);
+        assert!((sticks[1][1] - 0.5).abs() < 1e-6);
+
+        // 0.24 raw output minus a 0.20 game deadzone rescales to 0.05.
+        let effective = (sticks[1][0] * 2.0 - 1.0 - 0.2) / 0.8;
+        assert!((effective - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn output_deadzone_preserves_direction_full_range_and_center_gate() {
+        let mut sticks = [[0.65, 0.7], [1.0, 1.0]];
+        // Signed vector [0.3, 0.4] has magnitude 0.5 and maps to 0.6.
+        apply_output_deadzone(&mut sticks, [0.2, 0.2]);
+        assert!((sticks[0][0] - 0.68).abs() < 1e-6);
+        assert!((sticks[0][1] - 0.74).abs() < 1e-6);
+        assert_eq!(sticks[1], [1.0, 1.0]);
+
+        let mut center_noise = [[0.503, 0.503], [0.497, 0.497]];
+        apply_output_deadzone(&mut center_noise, [0.2, 0.2]);
+        assert_eq!(center_noise, [[0.5, 0.5], [0.5, 0.5]]);
+    }
 
     #[test]
     fn maps_pro_buttons_triggers_and_centered_sticks_like_original_defaults() {
@@ -653,6 +732,7 @@ mod tests {
         assert_eq!(state.borrow().update_attempts.len(), 3);
 
         // Third attempt succeeds on the original target.
+        assert!(output.pads[0].submitted_at.is_none());
         let third = output.update_at(
             &[pressed_a(controller(0, true))],
             now + Duration::from_millis(3),
@@ -663,10 +743,12 @@ mod tests {
         assert!(state.borrow().dropped.is_empty());
 
         // The retried report is now recorded, so an unchanged state sends nothing.
+        assert!(output.pads[0].submitted_at.is_some());
         output.update_at(
             &[pressed_a(controller(0, true))],
             now + Duration::from_millis(4),
         );
+        assert!(output.pads[0].submitted_at.is_none());
         assert_eq!(state.borrow().update_attempts.len(), 4);
     }
 

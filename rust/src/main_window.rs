@@ -214,6 +214,8 @@ enum ConfigField {
     GyroStickReduction,
     StickDeadzoneLeft,
     StickDeadzoneRight,
+    OutputDeadzoneLeft,
+    OutputDeadzoneRight,
     EnableGyro,
     GyroToJoyOrMouse,
     EnableXboxOutput,
@@ -301,11 +303,13 @@ const CONFIG_ROWS: &[ConfigRow] = &[
     ConfigRow::boolean("体感融合姿态", ConfigField::UseFilteredImu),
     ConfigRow::text("鼠标灵敏度X(px/rad)", ConfigField::GyroMouseSensitivityX),
     ConfigRow::text("鼠标灵敏度Y(px/rad)", ConfigField::GyroMouseSensitivityY),
-    ConfigRow::text("摇杆灵敏度X(63.7=1x)", ConfigField::GyroStickSensitivityX),
-    ConfigRow::text("摇杆灵敏度Y(63.7=1x)", ConfigField::GyroStickSensitivityY),
+    ConfigRow::text("体感摇杆倍率 X", ConfigField::GyroStickSensitivityX),
+    ConfigRow::text("体感摇杆倍率 Y", ConfigField::GyroStickSensitivityY),
     ConfigRow::text("摇杆缩减系数", ConfigField::GyroStickReduction),
     ConfigRow::text("左摇杆死区(0自动)", ConfigField::StickDeadzoneLeft),
     ConfigRow::text("右摇杆死区(0自动)", ConfigField::StickDeadzoneRight),
+    ConfigRow::text("左摇杆输出死区补偿", ConfigField::OutputDeadzoneLeft),
+    ConfigRow::text("右摇杆输出死区补偿", ConfigField::OutputDeadzoneRight),
     ConfigRow::text("AHRS beta", ConfigField::AhrsBeta),
     ConfigRow::mapping("Capture 键", ConfigField::Capture),
     ConfigRow::mapping("Home 键", ConfigField::Home),
@@ -331,9 +335,9 @@ const CONFIG_SECTIONS: &[(usize, &str)] = &[
     (5, "震动"),
     (10, "灯光"),
     (12, "体感输出"),
-    (23, "特殊按键映射"),
-    (28, "电源管理"),
-    (31, "诊断"),
+    (25, "特殊按键映射"),
+    (30, "电源管理"),
+    (33, "诊断"),
 ];
 
 /// Returns the label/control geometry for a configuration row. Most rows use
@@ -429,6 +433,10 @@ fn row_value(config: &Config, field: ConfigField) -> RowValue {
         ConfigField::GyroStickReduction => RowValue::Text(config.gyro_stick_reduction.to_string()),
         ConfigField::StickDeadzoneLeft => RowValue::Text(config.stick_deadzone_left.to_string()),
         ConfigField::StickDeadzoneRight => RowValue::Text(config.stick_deadzone_right.to_string()),
+        ConfigField::OutputDeadzoneLeft => RowValue::Text(config.output_deadzone_left.to_string()),
+        ConfigField::OutputDeadzoneRight => {
+            RowValue::Text(config.output_deadzone_right.to_string())
+        }
         ConfigField::EnableGyro => RowValue::Bool(config.enable_gyro),
         ConfigField::GyroToJoyOrMouse => {
             RowValue::Text(config.gyro_output_mode.serialize().to_owned())
@@ -594,6 +602,18 @@ fn apply_row_values(base: &Config, values: &[(ConfigField, RowValue)]) -> Result
                     .trim()
                     .parse()
                     .map_err(|_| format!("右摇杆死区不是有效整数：{text:?}"))?;
+            }
+            (ConfigField::OutputDeadzoneLeft, RowValue::Text(text)) => {
+                config.output_deadzone_left = text
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("左摇杆输出死区补偿不是有效数值：{text:?}"))?;
+            }
+            (ConfigField::OutputDeadzoneRight, RowValue::Text(text)) => {
+                config.output_deadzone_right = text
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("右摇杆输出死区补偿不是有效数值：{text:?}"))?;
             }
             (ConfigField::EnableGyro, RowValue::Bool(v)) => config.enable_gyro = *v,
             (ConfigField::GyroToJoyOrMouse, RowValue::Text(text)) => {
@@ -5924,9 +5944,9 @@ mod tests {
             (5, ConfigField::EnableRumble),
             (10, ConfigField::HomeLedOn),
             (12, ConfigField::EnableGyro),
-            (23, ConfigField::Capture),
-            (28, ConfigField::AutoPowerOff),
-            (31, ConfigField::EnableDiagnostics),
+            (25, ConfigField::Capture),
+            (30, ConfigField::AutoPowerOff),
+            (33, ConfigField::EnableDiagnostics),
         ];
         assert_eq!(CONFIG_SECTIONS.len(), expected.len());
         for ((section_index, _), (expected_index, expected_field)) in
@@ -5966,6 +5986,8 @@ mod tests {
         config.enable_gyro = false;
         config.stick_deadzone_left = 150;
         config.stick_deadzone_right = 250;
+        config.output_deadzone_left = 0.12;
+        config.output_deadzone_right = 0.22;
         config.gyro_hold_toggle = false;
         config.auto_power_off = true;
         config.power_off_inactivity = 30;

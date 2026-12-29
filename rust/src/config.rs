@@ -26,13 +26,15 @@
 //!   `gyro_mouse_sensitivity` 仍被读取并同时作为 X/Y 值）。
 //! - `use_filtered_imu`：体感输出是否使用融合后的姿态（原版 `UseFilteredIMU`，默认 true；
 //!   false 时直接使用原始角速度）。
-//! - `gyro_stick_sensitivity_x`、`gyro_stick_sensitivity_y`、`gyro_stick_reduction`：
-//!   体感摇杆相对增益与物理摇杆缩减系数（默认 40.0/10.0/1.5；约 63.66 对应
-//!   irori 1x，沿用原有数值尺度；灵敏度允许负值反转方向）。摇杆输出按
-//!   角速度相对 180°/s 满杆速度映射，报告之间保持最近一次采样结果。
+//! - `gyro_stick_gain_x`、`gyro_stick_gain_y`、`gyro_stick_reduction`：
+//!   体感摇杆倍率与物理摇杆缩减系数（默认 0.2/0.05/1.5）。角速度（rad/s）直接乘以倍率。
 //! - `stick_deadzone_left`、`stick_deadzone_right`：物理摇杆径向死区覆盖值
 //!   （原始 12 位坐标，`0` 表示自动使用手柄出厂死区，缺省回退 200；最大
 //!   [`MAX_STICK_DEADZONE`]）。死区只作用于物理摇杆，不削减体感偏移。
+//! - `output_deadzone_left`、`output_deadzone_right`：虚拟 Xbox 最终摇杆输出的
+//!   径向死区补偿半径（`0` 表示关闭，范围
+//!   [`MIN_OUTPUT_DEADZONE`]..=[`MAX_OUTPUT_DEADZONE`]）。按游戏右/左摇杆死区半径
+//!   设置；补偿发生在物理摇杆与体感合成之后，不影响 DSU 或界面内部摇杆状态。
 //! - `ahrs_beta`：Madgwick AHRS 的 beta 参数（原版 `AHRS_beta`，默认 0.05，范围
 //!   [`MIN_AHRS_BETA`]..=[`MAX_AHRS_BETA`]）。
 //! - `hide_physical_controller`：连接手柄后是否通过 HidHide 自动屏蔽实体手柄，
@@ -163,15 +165,15 @@ pub const DEFAULT_GYRO_MOUSE_SENSITIVITY_X: u16 = 1200;
 /// 默认的体感鼠标 Y 灵敏度（像素/弧度，原版 `GyroMouseSensitivityY`）。
 pub const DEFAULT_GYRO_MOUSE_SENSITIVITY_Y: u16 = 800;
 /// 默认的体感摇杆 X 灵敏度（原版 `GyroStickSensitivityX`）。
-pub const DEFAULT_GYRO_STICK_SENSITIVITY_X: f32 = 40.0;
+pub const DEFAULT_GYRO_STICK_SENSITIVITY_X: f32 = 0.2;
 /// 默认的体感摇杆 Y 灵敏度（原版 `GyroStickSensitivityY`）。
-pub const DEFAULT_GYRO_STICK_SENSITIVITY_Y: f32 = 10.0;
+pub const DEFAULT_GYRO_STICK_SENSITIVITY_Y: f32 = 0.05;
 /// 默认的体感摇杆物理范围缩减系数（原版 `GyroStickReduction`）。
 pub const DEFAULT_GYRO_STICK_REDUCTION: f32 = 1.5;
 /// 允许的最小体感摇杆灵敏度（允许负值反转方向）。
-pub const MIN_GYRO_STICK_SENSITIVITY: f32 = -1000.0;
+pub const MIN_GYRO_STICK_SENSITIVITY: f32 = -5.0;
 /// 允许的最大体感摇杆灵敏度。
-pub const MAX_GYRO_STICK_SENSITIVITY: f32 = 1000.0;
+pub const MAX_GYRO_STICK_SENSITIVITY: f32 = 5.0;
 /// 允许的最小体感摇杆缩减系数。
 pub const MIN_GYRO_STICK_REDUCTION: f32 = 0.1;
 /// 允许的最大体感摇杆缩减系数。
@@ -182,6 +184,12 @@ pub const DEFAULT_GYRO_HOLD_TOGGLE: bool = true;
 pub const DEFAULT_STICK_DEADZONE: u16 = 0;
 /// 允许的最大物理摇杆径向死区（原始 12 位坐标）。
 pub const MAX_STICK_DEADZONE: u16 = 1000;
+/// 默认的虚拟 Xbox 最终输出死区补偿半径（`0` 表示关闭）。
+pub const DEFAULT_OUTPUT_DEADZONE: f32 = 0.0;
+/// 允许的最小最终输出死区补偿半径。
+pub const MIN_OUTPUT_DEADZONE: f32 = 0.0;
+/// 允许的最大最终输出死区补偿半径（归一化满行程比例）。
+pub const MAX_OUTPUT_DEADZONE: f32 = 0.8;
 /// 允许的最小体感鼠标灵敏度（像素/弧度）。
 pub const MIN_GYRO_MOUSE_SENSITIVITY: u16 = 50;
 /// 允许的最大体感鼠标灵敏度（像素/弧度）。
@@ -384,9 +392,9 @@ pub struct Config {
     /// [`DEFAULT_GYRO_MOUSE_SENSITIVITY_Y`]，有效范围
     /// [`MIN_GYRO_MOUSE_SENSITIVITY`]..=[`MAX_GYRO_MOUSE_SENSITIVITY`]。
     pub gyro_mouse_sensitivity_y: u16,
-    /// 体感摇杆 X 灵敏度（原版 `GyroStickSensitivityX`，默认 40.0）。
+    /// 体感摇杆 X 倍率（默认 0.2）。
     pub gyro_stick_sensitivity_x: f32,
-    /// 体感摇杆 Y 灵敏度（原版 `GyroStickSensitivityY`，默认 10.0，可为负）。
+    /// 体感摇杆 Y 倍率（默认 0.05，可为负）。
     pub gyro_stick_sensitivity_y: f32,
     /// 体感摇杆物理范围缩减系数（原版 `GyroStickReduction`，默认 1.5）。
     pub gyro_stick_reduction: f32,
@@ -394,6 +402,10 @@ pub struct Config {
     pub stick_deadzone_left: u16,
     /// 右摇杆物理径向死区覆盖值（原始 12 位坐标；0 表示自动使用出厂值）。
     pub stick_deadzone_right: u16,
+    /// 虚拟 Xbox 左摇杆最终输出径向死区补偿半径（0 表示关闭）。
+    pub output_deadzone_left: f32,
+    /// 虚拟 Xbox 右摇杆最终输出径向死区补偿半径（0 表示关闭）。
+    pub output_deadzone_right: f32,
     /// 体感输出是否使用融合姿态（原版 `UseFilteredIMU`，默认 true）。
     pub use_filtered_imu: bool,
     /// Madgwick AHRS beta（原版 `AHRS_beta`，默认 0.05）。
@@ -448,6 +460,8 @@ impl Default for Config {
             gyro_stick_reduction: DEFAULT_GYRO_STICK_REDUCTION,
             stick_deadzone_left: DEFAULT_STICK_DEADZONE,
             stick_deadzone_right: DEFAULT_STICK_DEADZONE,
+            output_deadzone_left: DEFAULT_OUTPUT_DEADZONE,
+            output_deadzone_right: DEFAULT_OUTPUT_DEADZONE,
             use_filtered_imu: DEFAULT_USE_FILTERED_IMU,
             ahrs_beta: DEFAULT_AHRS_BETA,
             hide_physical_controller: DEFAULT_HIDE_PHYSICAL_CONTROLLER,
@@ -528,6 +542,20 @@ pub enum ConfigError {
         key: &'static str,
         /// 越界数值。
         value: u16,
+    },
+    /// 最终输出死区补偿半径不是有效数值。
+    InvalidOutputDeadzone {
+        /// 配置键名（`output_deadzone_left` 或 `_right`）。
+        key: &'static str,
+        /// 原始文本值。
+        value: String,
+    },
+    /// 最终输出死区补偿半径超出允许范围或不是有限数值。
+    OutputDeadzoneOutOfRange {
+        /// 配置键名。
+        key: &'static str,
+        /// 越界数值。
+        value: f32,
     },
     /// 震动频率配置不是有效的无符号整数。
     InvalidRumbleFrequency {
@@ -631,6 +659,14 @@ impl fmt::Display for ConfigError {
             Self::StickDeadzoneOutOfRange { key, value } => write!(
                 f,
                 "{key}={value} 超出允许范围 0..={MAX_STICK_DEADZONE}"
+            ),
+            Self::InvalidOutputDeadzone { key, value } => write!(
+                f,
+                "{key} 不是有效的数值：{value:?}（应为 {MIN_OUTPUT_DEADZONE}..={MAX_OUTPUT_DEADZONE} 之间的小数，0 表示关闭）"
+            ),
+            Self::OutputDeadzoneOutOfRange { key, value } => write!(
+                f,
+                "{key}={value} 超出允许范围 {MIN_OUTPUT_DEADZONE}..={MAX_OUTPUT_DEADZONE}"
             ),
             Self::InvalidRumbleFrequency { key, value } => write!(
                 f,
@@ -806,13 +842,19 @@ impl Config {
                         }
                     })?;
                 }
-                "gyro_stick_sensitivity_x" => {
-                    config.gyro_stick_sensitivity_x =
-                        parse_gyro_stick_sensitivity("gyro_stick_sensitivity_x", value)?;
+                "gyro_stick_gain_x" | "gyro_stick_sensitivity_x" => {
+                    config.gyro_stick_sensitivity_x = parse_gyro_stick_sensitivity(
+                        "gyro_stick_gain_x",
+                        value,
+                        key == "gyro_stick_sensitivity_x",
+                    )?;
                 }
-                "gyro_stick_sensitivity_y" => {
-                    config.gyro_stick_sensitivity_y =
-                        parse_gyro_stick_sensitivity("gyro_stick_sensitivity_y", value)?;
+                "gyro_stick_gain_y" | "gyro_stick_sensitivity_y" => {
+                    config.gyro_stick_sensitivity_y = parse_gyro_stick_sensitivity(
+                        "gyro_stick_gain_y",
+                        value,
+                        key == "gyro_stick_sensitivity_y",
+                    )?;
                 }
                 "gyro_stick_reduction" => {
                     config.gyro_stick_reduction = parse_gyro_stick_reduction(value)?;
@@ -824,6 +866,14 @@ impl Config {
                 "stick_deadzone_right" => {
                     config.stick_deadzone_right =
                         parse_stick_deadzone("stick_deadzone_right", value)?;
+                }
+                "output_deadzone_left" => {
+                    config.output_deadzone_left =
+                        parse_output_deadzone("output_deadzone_left", value)?;
+                }
+                "output_deadzone_right" => {
+                    config.output_deadzone_right =
+                        parse_output_deadzone("output_deadzone_right", value)?;
                 }
                 "gyro_hold_toggle" => {
                     config.gyro_hold_toggle = parse_bool_option("gyro_hold_toggle", value)?;
@@ -903,8 +953,8 @@ impl Config {
             ));
         }
         for (key, sensitivity) in [
-            ("gyro_stick_sensitivity_x", self.gyro_stick_sensitivity_x),
-            ("gyro_stick_sensitivity_y", self.gyro_stick_sensitivity_y),
+            ("gyro_stick_gain_x", self.gyro_stick_sensitivity_x),
+            ("gyro_stick_gain_y", self.gyro_stick_sensitivity_y),
         ] {
             if !sensitivity.is_finite()
                 || !(MIN_GYRO_STICK_SENSITIVITY..=MAX_GYRO_STICK_SENSITIVITY).contains(&sensitivity)
@@ -929,6 +979,19 @@ impl Config {
         ] {
             if deadzone > MAX_STICK_DEADZONE {
                 return Err(ConfigError::StickDeadzoneOutOfRange {
+                    key,
+                    value: deadzone,
+                });
+            }
+        }
+        for (key, deadzone) in [
+            ("output_deadzone_left", self.output_deadzone_left),
+            ("output_deadzone_right", self.output_deadzone_right),
+        ] {
+            if !deadzone.is_finite()
+                || !(MIN_OUTPUT_DEADZONE..=MAX_OUTPUT_DEADZONE).contains(&deadzone)
+            {
+                return Err(ConfigError::OutputDeadzoneOutOfRange {
                     key,
                     value: deadzone,
                 });
@@ -1017,14 +1080,17 @@ gyro_output_mode={gyro_mode}
 gyro_mouse_sensitivity_x={gyro_sensitivity_x}
 # 体感鼠标 Y 灵敏度（像素/弧度，范围 {gyro_min}..={gyro_max}，默认 {gyro_default_y}）
 gyro_mouse_sensitivity_y={gyro_sensitivity_y}
-# 体感摇杆 X/Y 灵敏度（沿用旧融合模式尺度；约 63.66 对应 irori 1x；默认 40/10；负值反转）
-gyro_stick_sensitivity_x={gyro_stick_sensitivity_x}
-gyro_stick_sensitivity_y={gyro_stick_sensitivity_y}
+# 体感摇杆 X/Y 倍率（角速度 rad/s × 倍率；默认 0.2/0.05；范围 -5 到 5；负值反转）
+gyro_stick_gain_x={gyro_stick_sensitivity_x}
+gyro_stick_gain_y={gyro_stick_sensitivity_y}
 # 体感摇杆物理范围缩减系数（原版 GyroStickReduction，范围 {stick_reduction_min}..={stick_reduction_max}，默认 {stick_reduction_default}）
 gyro_stick_reduction={gyro_stick_reduction}
 # 物理摇杆径向死区覆盖（原始 12 位坐标，范围 0..={stick_deadzone_max}；0=自动使用手柄出厂死区，缺省回退 200）
 stick_deadzone_left={stick_deadzone_left}
 stick_deadzone_right={stick_deadzone_right}
+# 虚拟 Xbox 最终输出径向死区补偿（0=关闭；范围 {output_deadzone_min}..={output_deadzone_max}；按游戏右/左摇杆死区半径填写，如 0.20）
+output_deadzone_left={output_deadzone_left}
+output_deadzone_right={output_deadzone_right}
 # 体感输出是否使用融合姿态（原版 UseFilteredIMU，false 时直接使用原始角速度；默认 true）
 use_filtered_imu={use_filtered_imu}
 # Madgwick AHRS beta（原版 AHRS_beta，范围 {beta_min}..={beta_max}，默认 {beta_default}）
@@ -1087,6 +1153,10 @@ gyro_hold_toggle={gyro_hold_toggle}
             stick_deadzone_max = MAX_STICK_DEADZONE,
             stick_deadzone_left = self.stick_deadzone_left,
             stick_deadzone_right = self.stick_deadzone_right,
+            output_deadzone_min = MIN_OUTPUT_DEADZONE,
+            output_deadzone_max = MAX_OUTPUT_DEADZONE,
+            output_deadzone_left = self.output_deadzone_left,
+            output_deadzone_right = self.output_deadzone_right,
             stick_reduction_min = MIN_GYRO_STICK_REDUCTION,
             stick_reduction_max = MAX_GYRO_STICK_REDUCTION,
             stick_reduction_default = DEFAULT_GYRO_STICK_REDUCTION,
@@ -1154,19 +1224,13 @@ impl fmt::Display for Config {
             "gyro_mouse_sensitivity_y={}",
             self.gyro_mouse_sensitivity_y
         )?;
-        writeln!(
-            f,
-            "gyro_stick_sensitivity_x={}",
-            self.gyro_stick_sensitivity_x
-        )?;
-        writeln!(
-            f,
-            "gyro_stick_sensitivity_y={}",
-            self.gyro_stick_sensitivity_y
-        )?;
+        writeln!(f, "gyro_stick_gain_x={}", self.gyro_stick_sensitivity_x)?;
+        writeln!(f, "gyro_stick_gain_y={}", self.gyro_stick_sensitivity_y)?;
         writeln!(f, "gyro_stick_reduction={}", self.gyro_stick_reduction)?;
         writeln!(f, "stick_deadzone_left={}", self.stick_deadzone_left)?;
         writeln!(f, "stick_deadzone_right={}", self.stick_deadzone_right)?;
+        writeln!(f, "output_deadzone_left={}", self.output_deadzone_left)?;
+        writeln!(f, "output_deadzone_right={}", self.output_deadzone_right)?;
         writeln!(f, "use_filtered_imu={}", self.use_filtered_imu)?;
         writeln!(f, "ahrs_beta={}", self.ahrs_beta)?;
         writeln!(
@@ -1219,13 +1283,18 @@ fn parse_power_off_inactivity(value: &str) -> Result<i32, ConfigError> {
     Ok(minutes)
 }
 
-fn parse_gyro_stick_sensitivity(key: &'static str, value: &str) -> Result<f32, ConfigError> {
+fn parse_gyro_stick_sensitivity(
+    key: &'static str,
+    value: &str,
+    legacy: bool,
+) -> Result<f32, ConfigError> {
     let parsed = value
         .parse::<f32>()
         .map_err(|_| ConfigError::InvalidGyroStickSensitivity {
             key,
             value: value.to_owned(),
         })?;
+    let parsed = if legacy { parsed / 200.0 } else { parsed };
     if !parsed.is_finite()
         || !(MIN_GYRO_STICK_SENSITIVITY..=MAX_GYRO_STICK_SENSITIVITY).contains(&parsed)
     {
@@ -1257,6 +1326,19 @@ fn parse_stick_deadzone(key: &'static str, value: &str) -> Result<u16, ConfigErr
         })?;
     if parsed > MAX_STICK_DEADZONE {
         return Err(ConfigError::StickDeadzoneOutOfRange { key, value: parsed });
+    }
+    Ok(parsed)
+}
+
+fn parse_output_deadzone(key: &'static str, value: &str) -> Result<f32, ConfigError> {
+    let parsed = value
+        .parse::<f32>()
+        .map_err(|_| ConfigError::InvalidOutputDeadzone {
+            key,
+            value: value.to_owned(),
+        })?;
+    if !parsed.is_finite() || !(MIN_OUTPUT_DEADZONE..=MAX_OUTPUT_DEADZONE).contains(&parsed) {
+        return Err(ConfigError::OutputDeadzoneOutOfRange { key, value: parsed });
     }
     Ok(parsed)
 }
@@ -1775,11 +1857,13 @@ enable_gyro=true\n\
 gyro_output_mode=mouse\n\
 gyro_mouse_sensitivity_x=900\n\
 gyro_mouse_sensitivity_y=800\n\
-gyro_stick_sensitivity_x=40\n\
-gyro_stick_sensitivity_y=10\n\
+gyro_stick_gain_x=0.2\n\
+gyro_stick_gain_y=0.05\n\
 gyro_stick_reduction=1.5\n\
 stick_deadzone_left=0\n\
 stick_deadzone_right=0\n\
+output_deadzone_left=0\n\
+output_deadzone_right=0\n\
 use_filtered_imu=true\n\
 ahrs_beta=0.05\n\
 hide_physical_controller=false\n\
@@ -1832,6 +1916,8 @@ gyro_hold_toggle=true\n"
             "gyro_mouse_sensitivity_x=",
             "stick_deadzone_left=",
             "stick_deadzone_right=",
+            "output_deadzone_left=",
+            "output_deadzone_right=",
             "gyro_hold_toggle=",
             "use_filtered_imu=",
             "ahrs_beta=",
@@ -2260,9 +2346,21 @@ ahrs_beta=0.25
     }
 
     #[test]
+    fn legacy_stick_values_convert_only_once() {
+        let config =
+            Config::parse("gyro_stick_sensitivity_x=230\ngyro_stick_sensitivity_y=-230").unwrap();
+        assert_eq!(config.gyro_stick_sensitivity_x, 1.15);
+        assert_eq!(config.gyro_stick_sensitivity_y, -1.15);
+        let saved = config.serialize();
+        assert!(saved.contains("gyro_stick_gain_x=1.15"));
+        assert!(!saved.contains("gyro_stick_sensitivity_"));
+        assert_eq!(Config::parse(&saved).unwrap(), config);
+    }
+
+    #[test]
     fn gyro_stick_options_parse_and_validate() {
         let config = Config::parse(
-            "gyro_stick_sensitivity_x=3.3\ngyro_stick_sensitivity_y=-3.3\ngyro_stick_reduction=1.5\n",
+            "gyro_stick_gain_x=3.3\ngyro_stick_gain_y=-3.3\ngyro_stick_reduction=1.5\n",
         )
         .unwrap();
         assert_eq!(config.gyro_stick_sensitivity_x, 3.3);
@@ -2394,6 +2492,60 @@ home_long_power_off=0
         .validate()
         .unwrap_err();
         assert!(matches!(error, ConfigError::StickDeadzoneOutOfRange { .. }));
+    }
+
+    #[test]
+    fn output_deadzone_defaults_zero_and_validates() {
+        let default = Config::default();
+        assert_eq!(default.output_deadzone_left, 0.0);
+        assert_eq!(default.output_deadzone_right, 0.0);
+        let parsed =
+            Config::parse("output_deadzone_left=0.15\noutput_deadzone_right = 0.2 # 游戏死区\n")
+                .unwrap();
+        assert_eq!(parsed.output_deadzone_left, 0.15);
+        assert_eq!(parsed.output_deadzone_right, 0.2);
+        assert_eq!(Config::parse(&parsed.serialize()).unwrap(), parsed);
+        assert_eq!(
+            Config::parse(&parsed.serialize_documented()).unwrap(),
+            parsed
+        );
+        assert_eq!(
+            Config::parse("output_deadzone_left=0.8")
+                .unwrap()
+                .output_deadzone_left,
+            MAX_OUTPUT_DEADZONE
+        );
+        for key in ["output_deadzone_left", "output_deadzone_right"] {
+            for bad in ["abc", "", "NaN", "inf", "-0.1", "0.81"] {
+                let error = Config::parse(&format!("{key}={bad}")).unwrap_err();
+                assert!(matches!(
+                    error,
+                    ConfigError::InvalidOutputDeadzone { .. }
+                        | ConfigError::OutputDeadzoneOutOfRange { .. }
+                ));
+            }
+            let error = Config::parse(&format!("{key}=0.81")).unwrap_err();
+            assert_eq!(
+                error,
+                ConfigError::OutputDeadzoneOutOfRange { key, value: 0.81 }
+            );
+        }
+        let error = Config {
+            output_deadzone_right: 0.81,
+            ..Config::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigError::OutputDeadzoneOutOfRange { .. }
+        ));
+        assert!(Config {
+            output_deadzone_left: f32::NAN,
+            ..Config::default()
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]

@@ -1,34 +1,51 @@
-# BetterJoyR（v0.3.1 · gyro-irori-test）
-> 当前是 `gyro-irori-test` 试验分支：摇杆从固定报告步进切换为角速度满杆映射，供实机比较手感；与主分支行为不同。
+# BetterJoyR 0.4.0 使用手册
 
-这是 BetterJoy v7.1 中文个人修改版的 Rust 重写（软件名 `BetterJoyR`），目标平台为 Windows x64。程序使用原生 Win32 界面（不依赖外部 GUI 框架），整合手柄 HID 接入、虚拟 Xbox 360 手柄、DSU 体感服务、体感映射、配置文件与安装包。
+[项目主页](https://github.com/laixiaoyu-v/BetterJoy-Rust-rewrite) · [下载](https://github.com/laixiaoyu-v/BetterJoy-Rust-rewrite/releases/latest)
 
+## 首次连接
 
-项目主页与下载页面：<https://github.com/laixiaoyu-v/BetterJoy-Rust-rewrite>（主界面与配置面板截图见仓库根 [`README.md`](../README.md#运行界面)）。
+1. 在 Windows x64 上安装 [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest)，通过系统蓝牙配对 Switch Pro。仅使用 DSU 时可关闭虚拟 Xbox 输出。
+2. 安装到可写目录，或将 ZIP 完整解压。运行 `betterjoy.exe`，等待出现「已连接 Switch Pro 手柄」和创建虚拟 Xbox 360 手柄的日志。未发现时点击「添加手柄」。
+3. 平放手柄，点击校准，按提示保持静止直到完成。校准结果按设备保存在 `imu-calibration.csv`。更换手柄后单独校准。
+4. 展开配置面板，修改后点击「应用」。需要按游戏切换时，新建并命名方案。`betterjoy-profiles/active-profile.txt` 记录活动方案，`profile_*.toml` 存放方案值。迁移时退出程序并一起复制配置、方案目录和校准文件。升级安装保留已有配置；解压 ZIP 时请跳过已有的 `betterjoy.toml`。
 
-## 已实现功能
+## FPS 微调示例
 
-- **手柄接入**：Nintendo Switch Pro Controller HID 枚举与初始化、标准输入报告读取、按键/摇杆/电量/IMU 解码、设备热插拔通知与被动扫描。
-- **虚拟手柄**：ViGEmBus Xbox 360 虚拟手柄输出，按键与摇杆映射、A/B 与 X/Y 交换、HD 震动频率设置与震动回传。
-- **DSU/Cemuhook 服务**：UDP 监听、查询、订阅与手柄/体感数据推送（`enable_dsu`、`dsu_listen_address`）。
-- **融合姿态**：每份 `0x30` 报告解析并积分全部 3 组 5 ms IMU 样本；使用局部坐标系四元数增量计算 yaw/pitch，避免大倾角/侧握时的轴耦合；关闭融合姿态时跳过 AHRS 计算，直接使用 3 组样本平均角速度 × 实际报告间隔。
-- **物理摇杆死区**：初始化时读取手柄 SPI 出厂径向死区（异常回退 200），使用缩放径向死区（死区内严格归零、死区外重新铺满 ±1、边缘无跳变），支持按左右摇杆配置覆盖值并热更新。
-- **特殊按键映射**：Capture / Home / 重新居中 / 激活体感默认全部未配置，可映射为键盘按键、鼠标按钮（`mse_*`）或手柄按钮位（`joy_*`），界面支持按键捕获与下拉选择。
-- **HidHide**：默认关闭（与原版 `UseHIDG` 一致），开启后通过 HidHide 官方 `\\.\HidHide` IOCTL 接口直接把实体手柄设备实例加入隐藏列表、把自身加入应用白名单，仅保留虚拟 Xbox 手柄；Inno Setup 安装包内置 HidHide 驱动（可选组件，仅安装时授权一次），运行时无需 UAC 提权，不依赖 HidHideCLI 或图形客户端。
-- **电源与灯光**：HOME LED、递增玩家指示灯、无操作自动关机、长按 HOME/Capture 关机、退出时自动关机。
-- **配置文件与方案**：`betterjoy.toml`（UTF-8 `key=value`）保存全部设置，支持多个配置方案（新增、重命名、删除、切换、应用），方案保存在配置文件旁的 `betterjoy-profiles/` 目录。
-- **外观**：固定浅色配色；Windows 11 上使用 DWM Acrylic 背景、圆角与阴影（系统不支持或关闭透明效果时回退为纯浅色背景）；自绘标题栏只保留最小化与关闭按钮，不提供最大化。
+选「右摇杆」并将「激活体感」绑定到 ZL，开启「按住激活体感」。以下为一组试用参数，适合从游戏右摇杆径向死区为 20% 的情况开始调整：
+
+```ini
+enable_gyro=true
+gyro_output_mode=joy_right
+active_gyro=joy_12
+gyro_hold_toggle=true
+use_filtered_imu=false
+gyro_stick_gain_x=1.2
+gyro_stick_gain_y=1.2
+gyro_stick_reduction=1
+output_deadzone_right=0.2
+```
+
+先将补偿设为 0，在训练场缓慢转动手柄。若小动作没有响应，按游戏死区设置提高补偿，每次可微调 0.01。起步突然跳动时降低补偿；静止也会移动时先检查校准与实体摇杆漂移。最后调 X/Y 倍率控制转向速度。游戏采用轴向死区、加速度或另有输入转换时，数值未必与游戏设置一一对应。
+
+原始模式用最新一组已校准角速度直接驱动摇杆，无额外角速度死区或平滑。默认融合模式用每份报告的三组 IMU 样本更新姿态，再将局部四元数增量除以报告间隔。原始体感鼠标使用三组均值和实际时间间隔；鼠标灵敏度与摇杆倍率独立。
+
+## 常见问题
+
+- **游戏识别两只手柄**：检查 Steam Input 等重复映射。需要隐藏实体设备时安装 HidHide，开启「屏蔽原手柄」并重新连接。
+- **模拟器收不到体感**：开启 DSU，确认客户端和服务端地址一致、UDP 端口未被占用。同机默认使用 `127.0.0.1:26760`。
+- **设置无法保存**：确认所在目录可写，检查当前选择的方案。可用 `--config` 指向用户有写入权限的位置。
+- **支持范围**：以 Switch Pro 标准报告为目标。第三方兼容手柄的 IMU、震动和灯光可能有差异；不提供 Joy-Con 合并或虚拟 DS4 输出。
 
 ## 命令行与配置文件
 
 默认读取程序同目录的 `betterjoy.toml`，也可以显式指定：
 
 ```powershell
-betterjoy.exe
-betterjoy.exe '127.0.0.1:26760'
-betterjoy.exe --config .\betterjoy.toml
-betterjoy.exe --write-default-config .\betterjoy.toml
-betterjoy.exe --help
+.\betterjoy.exe
+.\betterjoy.exe '127.0.0.1:26760'
+.\betterjoy.exe --config .\betterjoy.toml
+.\betterjoy.exe --write-default-config .\betterjoy.toml
+.\betterjoy.exe --help
 ```
 
 命令行中的 `IP:端口` 优先于配置文件中的 `dsu_listen_address`。配置文件采用 UTF-8 `key=value` 文本（不是分段 TOML 语法）：空行、`#` 注释、未知键以及不含 `=` 的行会被忽略；缺失的键使用默认值；重复键以最后一个合法值为准；已知键的值不合法时启动会报告错误。使用 `--write-default-config` 可生成带全部键说明与默认值的模板（文件已存在时不会覆盖）。
@@ -36,6 +53,10 @@ betterjoy.exe --help
 布尔配置项接受 `true`/`false`，也接受 `1`/`0`、`yes`/`no`、`on`/`off`（忽略大小写）。浮点配置项不接受 `NaN`/无穷大；越界值会被拒绝。各键说明如下。
 
 ### DSU 与诊断
+
+设备发现和初始化在后台按需执行。每只手柄用 `hidapi` 的 Windows 原生 `OVERLAPPED` 读取和 32 帧无锁环形队列；独立写句柄试写失败时回退到单句柄。输入线程收到报告立即唤醒，空闲时延长等待。Xbox 输出线程只合并按键和连接状态相同的连续帧，队列饱和时等待空位。DSU 使用独立线程和最新状态快照，诊断写盘使用有界队列，过载时跳过诊断记录并提示。
+
+开启周期诊断后，`gyro-diagnostics.csv` 的 `latency_us` 列按槽位列出输入排队、解析映射、输出排队、Xbox 提交和 HID→Xbox 合计耗时（微秒）的平均值、P95 和 P99。每周期最多统计前 16384 个有新输入且成功提交的样本，合并帧以最后一份报告计。计时从主机读取返回到 ViGEm 提交成功，包含输出线程调度和同批前序槽位处理时间；不包含无线传输、游戏轮询和显示耗时。
 
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -66,17 +87,20 @@ betterjoy.exe --help
 | `gyro_output_mode` | `joy_right` | 体感输出目标（原版 `GyroToJoyOrMouse`，配置面板「体感输出模式」选项卡）：`none` 关闭、`mouse` 系统鼠标、`joy_left` 左摇杆、`joy_right` 右摇杆。旧写法 `gyro_to_joy_or_mouse` 仍兼容；旧布尔键 `enable_gyro_mouse=true` 映射为 `mouse`，`false` 映射为 `none`。 |
 | `gyro_mouse_sensitivity_x` | `1200` | 体感鼠标水平灵敏度（像素/弧度），范围 `50..=2000`（配置面板「鼠标灵敏度X(px/rad)」）。旧键 `gyro_mouse_sensitivity` 会同时设置 X/Y。 |
 | `gyro_mouse_sensitivity_y` | `800` | 体感鼠标垂直灵敏度（像素/弧度），范围 `50..=2000`（配置面板「鼠标灵敏度Y(px/rad)」）。 |
-| `gyro_stick_sensitivity_x` | `40` | X 轴灵敏度，范围 `-1000..=1000`；按原有融合模式灵敏度换算，约 `63.66` 对应 irori 灵敏度 `1.0`，负值反转方向（配置面板「摇杆灵敏度X(63.7=1x)」）。 |
-| `gyro_stick_sensitivity_y` | `10` | Y 轴灵敏度，范围 `-1000..=1000`；单位与 X 相同，负值反转方向（配置面板「摇杆灵敏度Y(63.7=1x)」）。 |
+| `gyro_stick_gain_x` | `0.2` | 体感摇杆水平倍率，范围 `-5..=5`，负值反转方向。 |
+| `gyro_stick_gain_y` | `0.05` | 体感摇杆垂直倍率，范围 `-5..=5`，负值反转方向。 |
 | `gyro_stick_reduction` | `1.5` | 体感摇杆激活时物理摇杆行程缩减系数（原版 `GyroStickReduction`，配置面板「摇杆缩减系数」），范围 `0.1..=10.0`；`1` 不缩减，数值越大物理摇杆在当前输出上的占比越小。 |
 | `stick_deadzone_left` | `0` | 左摇杆物理径向死区覆盖值（原始 12 位坐标，配置面板「左摇杆死区(0自动)」），范围 `0..=1000`；`0` 表示自动使用手柄出厂死区（读取失败时回退 `200`）。死区只作用于物理摇杆，不削减体感偏移。 |
 | `stick_deadzone_right` | `0` | 右摇杆物理径向死区覆盖值，格式与范围同 `stick_deadzone_left`（配置面板「右摇杆死区(0自动)」）。修改后对已连接手柄立即生效。 |
-| `use_filtered_imu` | `true` | 是否使用 Madgwick 融合姿态（原版 `UseFilteredIMU`，配置面板「体感融合姿态」）。`true` 时逐样本积分 3 组 IMU 样本，由相邻局部姿态计算 yaw/pitch 角速度；`false` 时使用原始角速度。两者均按 180°/s 满杆速度映射。 |
+| `output_deadzone_left` | `0` | 虚拟 Xbox 左摇杆最终输出径向死区补偿半径，范围 `0..=0.8`，`0` 关闭（配置面板「左摇杆输出死区补偿」）。 |
+| `output_deadzone_right` | `0` | 虚拟 Xbox 右摇杆最终输出径向死区补偿半径，范围 `0..=0.8`，`0` 关闭（配置面板「右摇杆输出死区补偿」）。按游戏右摇杆死区半径填写，例如 `0.20`；按配置方案保存，便于为不同游戏分别设置。 |
+| `use_filtered_imu` | `true` | 是否使用 Madgwick 融合姿态。`true` 时逐样本积分 3 组 IMU 样本，由相邻局部姿态计算 yaw/pitch 角速度；`false` 时使用原始角速度。 |
 | `ahrs_beta` | `0.05` | Madgwick AHRS 的 beta 参数（原版 `AHRS_beta`，配置面板「AHRS beta」），范围 `0..=10`；越大加速度计校正越强，姿态收敛更快但更容易受加速度噪声影响。 |
 
 #### 体感灵敏度、死区与校准补充说明
 
-- **摇杆映射（irori 风格测试分支）**：原始模式直接取陀螺仪角速度；融合模式用相邻四元数局部姿态差除以实际报告间隔得到角速度。两种来源统一换算成 °/s，按 `rate / 180°/s × 增益` 得到摇杆偏移；新 IMU 报告到达时更新输出，报告间隔之间保持最近一次采样结果，超过 30 ms 无新报告后归零。实体摇杆输入先除以缩减系数，再和体感偏移相加并限幅。
+- **摇杆映射**：每份新报告按 `角速度（rad/s）× 对应轴倍率` 计算偏移。报告之间保持偏移，30 ms 无新报告则将偏移归零。实体摇杆输入先除以缩减系数，再和体感偏移相加并限幅。旧键 `gyro_stick_sensitivity_x/y` 读取时除以 200，保存时写入新键。
+- **最终输出死区补偿**：`output_deadzone_left/right` 只作用于虚拟 Xbox 手柄的最终摇杆值，在物理摇杆死区和体感偏移合成之后执行，不改变 DSU、界面显示或内部状态。值为对应游戏摇杆的径向死区半径；补偿开启时，合成向量的模长 `m` 在 `0.01 < m < 1` 时映射为 `d + (1 - d) × m`，方向不变，`m >= 1` 保持不变，`m <= 0.01` 视为中心，避免静止噪声被推出死区。`d=0` 完全保持原输出。该补偿仅按当前配置方案生效，可按游戏分别设置。
 - **诊断日志**：启用 `enable_diagnostics` 后，除界面诊断信息外，还会在配置文件旁写入 `gyro-diagnostics.csv`，记录报告间隔（最近/最小/平均/最大）、无效报告数、模式、角速度、融合四元数及映射后的左右摇杆值，便于定位短时卡顿。
 - **高详细度体感诊断**：独立开关 `enable_detailed_gyro_diagnostics`（默认关闭），与周期诊断 `enable_diagnostics` 相互独立。开启后在配置文件旁写入 `gyro-diagnostics-detailed.csv`，每次主循环观察到新的 IMU 时间戳时记录报告序号、手柄/主机间隔、陀螺仪和加速度、融合姿态、物理摇杆、体感输出摇杆及关键映射参数；关闭时不产生该文件的记录。此记录适合短时实测，文件增长速度较快。
 - **物理摇杆死区**：连接时从 SPI 读取左右摇杆出厂径向死区（`0x6086`/`0x6098`，异常值或读取失败回退 `200`）。死区以校准中心为圆心、在原始 12 位坐标中判定；死区内输出严格中心 `0.5`，死区外将剩余行程重新铺满到 `±1`，边缘不会从 `0` 跳到非零。左右摇杆归属：`stick_deadzone_left` 对应左摇杆，`stick_deadzone_right` 对应右摇杆。
@@ -91,7 +115,7 @@ betterjoy.exe --help
 
 - Inno Setup 安装包内置 HidHide 1.5.230 驱动（可选组件，默认勾选，MIT 许可见 `installer/vendor/HidHide-LICENSE.txt`），只在安装时弹一次管理员授权；静默安装（`/VERYSILENT`）时会跳过该驱动组件。
 - 运行时直接通过 `\\.\HidHide` 控制设备的 IOCTL 接口读写白名单、隐藏列表与全局开关，无需提权、不弹 PowerShell UAC，也不启动外部 CLI 进程。
-- 程序运行时会把自身加入 HidHide 应用白名单，并在手柄连接时把设备实例路径加入隐藏列表；卸载本程序不会卸载 HidHide 驱动。安装程序会自动删除 HidHide 的「Configuration Client」桌面快捷方式，界面完全由本程序管理。
+- 程序运行时会把自身加入 HidHide 应用白名单，并在手柄连接时把设备实例路径加入隐藏列表；卸载本程序不会卸载 HidHide 驱动。
 
 ### 灯光与电源
 
@@ -119,33 +143,3 @@ betterjoy.exe --help
 - `key_<u16 十进制虚拟键码>`：键盘按键，例如 `key_120` 为 F9；键码按原始数值保存，不做旧版 KeyCode 到 Win32 VK 的转换。
 - `mse_<0..=5>`：WindowsInput 鼠标按钮码：`0` 无操作、`1` 左键、`2` 右键、`3` 中键、`4` 侧键 1、`5` 侧键 2。
 - `joy_<0..=31>`：虚拟手柄按钮位索引；界面下拉菜单列出了 Pro 手柄常用按钮（方向键、`-`/`+`、HOME、Capture、L3/R3、L/R/ZL/ZR、A/B/X/Y 等），配置文件也接受 `0..=31` 的任意目标位。
-
-## 构建
-
-需要 Windows x64、稳定版 Rust 工具链（`x86_64-pc-windows-msvc`）、Visual Studio C++ 生成工具（MSVC 链接器）以及 Windows SDK（`build.rs` 需要 `rc.exe` 嵌入图标）。
-
-```powershell
-cd rust
-cargo fmt --all -- --check
-cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-cargo test --all-targets --target x86_64-pc-windows-msvc
-cargo build --release --target x86_64-pc-windows-msvc
-```
-
-生成的可执行文件位于 `rust/target/x86_64-pc-windows-msvc/release/betterjoy.exe`。
-
-## CI 与安装包
-
-`.github/workflows/rust.yml` 在推送到 `rust-rewrite` 分支、推送 `v*` 标签、针对该分支的 Pull Request 或手动触发（workflow_dispatch）时运行，包含：
-
-- `cargo fmt --all -- --check`、Clippy（`-D warnings`）、全部测试、release 构建；
-- 打包 Windows x64 ZIP（`betterjoy.exe`、示例 `betterjoy.toml`、`README.md`、`LICENSE`）；
-- 使用 Inno Setup 编译安装程序，并静默执行安装、升级、卸载冒烟测试（验证用户配置在升级/卸载后保留）；
-- 上传 `betterjoy-rust-windows-x64`（单文件 EXE）、`betterjoy-rust-windows-x64-zip`、`betterjoy-rust-windows-x64-installer` 三个 artifact（保留 14 天）；
-- 推送 `v*` 标签时，将 `betterjoy.exe`、ZIP 包和安装程序发布到 GitHub Releases（当前示例 `v0.3.1`）。
-
-## 当前限制
-
-- 手柄 HID 接入目前仅支持 Pro Controller；由于缺少 Joy-Con 实机，Joy-Con 左右合并功能已裁剪；SNES/N64 手柄虚拟输出暂不实现（个人暂无使用需求）；DualShock 4 虚拟输出尚未移植，后续补充。
-- 虚拟 Xbox 手柄需要安装 ViGEmBus；HidHide 自动屏蔽默认关闭，需安装 HidHide 驱动（安装包内置可选组件），开启后需重新插拔手柄生效；缺少对应组件时程序仍可启动并给出错误提示，不会主动弹出 UAC 提权窗口。
-- 原项目采用 MIT 许可；请同时遵守仓库 `LICENSE` 和第三方依赖许可。

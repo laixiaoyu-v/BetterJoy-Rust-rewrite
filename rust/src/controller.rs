@@ -12,6 +12,8 @@ pub struct ControllerState {
     pub accel: [f32; 3],
     /// Angular velocity in rad/s, ordered x/y/z.
     pub gyro: [f32; 3],
+    /// Latest bias-corrected sample for raw gyro-to-stick mapping only.
+    pub latest_gyro: Option<[f32; 3]>,
     /// Fused quaternion in w/x/y/z order.
     pub orientation: [f32; 4],
     pub motion_timestamp_us: u64,
@@ -26,6 +28,7 @@ impl Default for ControllerState {
             sticks: [[0.5, 0.5]; 2],
             accel: [0.0; 3],
             gyro: [0.0; 3],
+            latest_gyro: None,
             orientation: [1.0, 0.0, 0.0, 0.0],
             motion_timestamp_us: 0,
         }

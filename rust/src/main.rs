@@ -1,11 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Write;
-use std::net::UdpSocket;
 use std::path::PathBuf;
-use std::thread;
 use std::time::{Duration, Instant};
+mod workers;
+mod workers_csv;
+use workers::{DsuWorker, LogWorker, OutputWorker, Record};
 
 type ImuBias = ([f32; 3], [f32; 3]);
 
@@ -51,7 +51,7 @@ fn mac_key(mac: [u8; 6]) -> String {
         .join(":")
 }
 
-fn load_imu_calibrations(path: &std::path::Path) -> HashMap<String, ([f32; 3], [f32; 3])> {
+fn load_imu_calibrations(path: &std::path::Path) -> HashMap<String, ImuBias> {
     let mut result = HashMap::new();
     if let Ok(text) = std::fs::read_to_string(path) {
         for line in text.lines() {
@@ -79,7 +79,7 @@ fn load_imu_calibrations(path: &std::path::Path) -> HashMap<String, ([f32; 3], [
 
 fn save_imu_calibrations(
     path: &std::path::Path,
-    values: &HashMap<String, ([f32; 3], [f32; 3])>,
+    values: &HashMap<String, ImuBias>,
 ) -> std::io::Result<()> {
     let mut entries: Vec<_> = values.iter().collect();
     entries.sort_by_key(|(key, _)| *key);
@@ -96,89 +96,8 @@ fn save_imu_calibrations(
     std::fs::write(path, text)
 }
 
-fn append_gyro_diagnostic_row(
-    path: &std::path::Path,
-    timestamp_ms: u128,
-    mode: &str,
-    gyro_active: bool,
-    controller: &ControllerInfo,
-    diagnostics: &betterjoy::hid::ControllerDiagnostics,
-) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    if file.metadata()?.len() == 0 {
-        writeln!(
-            file,
-            "unix_ms,slot,connected,mode,gyro_active,reports,invalid,report_id,motion_timestamp_us,report_dt_us,report_dt_min_us,report_dt_avg_us,report_dt_max_us,gyro_x,gyro_y,gyro_z,q_w,q_x,q_y,q_z,left_x,left_y,right_x,right_y"
-        )?;
-    }
-    let state = &controller.state;
-    writeln!(
-        file,
-        "{timestamp_ms},{},{},{mode},{gyro_active},{},{},{},{},{},{},{},{},{:.6},{:.6},{:.6},{:.7},{:.7},{:.7},{:.7},{:.6},{:.6},{:.6},{:.6}",
-        controller.slot,
-        state.connected,
-        diagnostics.reports_received,
-        diagnostics.invalid_reports,
-        diagnostics.last_report_id.map_or_else(|| "".to_owned(), |id| id.to_string()),
-        state.motion_timestamp_us,
-        diagnostics.last_report_interval_us.map_or_else(|| "".to_owned(), |value| value.to_string()),
-        diagnostics.min_report_interval_us.map_or_else(|| "".to_owned(), |value| value.to_string()),
-        diagnostics.average_report_interval_us.map_or_else(|| "".to_owned(), |value| value.to_string()),
-        diagnostics.max_report_interval_us.map_or_else(|| "".to_owned(), |value| value.to_string()),
-        state.gyro[0], state.gyro[1], state.gyro[2],
-        state.orientation[0], state.orientation[1], state.orientation[2], state.orientation[3],
-        state.sticks[0][0], state.sticks[0][1], state.sticks[1][0], state.sticks[1][1],
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_detailed_gyro_diagnostic_row(
-    path: &std::path::Path,
-    timestamp_ms: u128,
-    mode: &str,
-    gyro_active: bool,
-    config: &Config,
-    controller: &ControllerInfo,
-    raw_sticks: [[f32; 2]; 2],
-    diagnostics: &betterjoy::hid::ControllerDiagnostics,
-) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    if file.metadata()?.len() == 0 {
-        writeln!(
-            file,
-            "unix_ms,slot,report_seq,connected,report_id,mode,gyro_active,motion_timestamp_us,controller_dt_us,host_dt_us,gyro_x,gyro_y,gyro_z,accel_x,accel_y,accel_z,q_w,q_x,q_y,q_z,physical_left_x,physical_left_y,physical_right_x,physical_right_y,output_left_x,output_left_y,output_right_x,output_right_y,sensitivity_x,sensitivity_y,reduction,ahrs_beta"
-        )?;
-    }
-    let state = &controller.state;
-    writeln!(
-        file,
-        "{timestamp_ms},{},{},{},{},{mode},{gyro_active},{},{},{},{:.6},{:.6},{:.6},{:.5},{:.5},{:.5},{:.7},{:.7},{:.7},{:.7},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{:.5}",
-        controller.slot,
-        diagnostics.reports_received,
-        state.connected,
-        diagnostics.last_report_id.map_or_else(|| "".to_owned(), |id| id.to_string()),
-        state.motion_timestamp_us,
-        diagnostics.last_report_interval_us.map_or_else(|| "".to_owned(), |value| value.to_string()),
-        diagnostics.last_host_interval_us.map_or_else(|| "".to_owned(), |value| value.to_string()),
-        state.gyro[0], state.gyro[1], state.gyro[2],
-        state.accel[0], state.accel[1], state.accel[2],
-        state.orientation[0], state.orientation[1], state.orientation[2], state.orientation[3],
-        raw_sticks[0][0], raw_sticks[0][1], raw_sticks[1][0], raw_sticks[1][1],
-        state.sticks[0][0], state.sticks[0][1], state.sticks[1][0], state.sticks[1][1],
-        config.gyro_stick_sensitivity_x, config.gyro_stick_sensitivity_y,
-        config.gyro_stick_reduction, config.ahrs_beta,
-    )
-}
-
 use betterjoy::config::{Config, GyroOutputMode, MappingConfig};
 use betterjoy::controller::ControllerInfo;
-use betterjoy::dsu::{self, Subscription};
 use betterjoy::hid::ControllerManager;
 use betterjoy::keyinput;
 use betterjoy::keymap::{Event as KeymapEvent, Keymap, Mapping as RuntimeMapping};
@@ -186,18 +105,15 @@ use betterjoy::keymap::{Event as KeymapEvent, Keymap, Mapping as RuntimeMapping}
 use betterjoy::main_window::{self, UiCommand, UiUpdate};
 use betterjoy::mouse::{GyroMouse, GyroStick, StickTarget};
 use betterjoy::report::Button;
-use betterjoy::xoutput::XboxOutput;
 const GRAVITY_MPS2: f32 = 9.80665;
 #[cfg(windows)]
 use std::sync::mpsc::{Receiver, Sender};
 
 #[cfg(windows)]
 fn refresh_controllers(manager: &mut ControllerManager, ui_updates: &Option<Sender<UiUpdate>>) {
-    if let Ok(messages) = manager.refresh() {
-        for message in messages {
-            if let Some(updates) = ui_updates {
-                let _ = updates.send(UiUpdate::Log(message));
-            }
+    if let Err(err) = manager.refresh() {
+        if let Some(updates) = ui_updates {
+            let _ = updates.send(UiUpdate::Log(format!("无法启动 HID 扫描：{err}")));
         }
     }
 }
@@ -306,15 +222,13 @@ fn run_runtime(
     #[cfg(windows)] ui_commands: Option<Receiver<UiCommand>>,
 ) -> std::io::Result<()> {
     let address = &config.dsu_listen_address;
-    let mut socket = if config.enable_dsu {
-        let socket = UdpSocket::bind(address)?;
-        // 非阻塞：输入主循环不能被 DSU 的 recv 超时拖慢（原实现 5ms 超时会增加手柄延迟）。
-        socket.set_nonblocking(true)?;
+    let mut dsu_worker = if config.enable_dsu {
+        let service = DsuWorker::start(address, ui_updates.clone())?;
         println!("BetterJoyR 核心已启动，DSU 监听 {address}");
         if let Some(updates) = &ui_updates {
             let _ = updates.send(UiUpdate::Log(format!("DSU 服务器已监听 {address}。")));
         }
-        Some(socket)
+        Some(service)
     } else {
         println!("BetterJoyR 核心已启动，DSU 服务已禁用");
         if let Some(updates) = &ui_updates {
@@ -322,10 +236,6 @@ fn run_runtime(
         }
         None
     };
-    let server_id = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
     let mut manager = ControllerManager::new()
         .map_err(|error| std::io::Error::other(format!("HID 初始化失败：{error}")))?;
     manager.set_use_filtered_imu(config.use_filtered_imu);
@@ -338,23 +248,10 @@ fn run_runtime(
     if let Some(updates) = &ui_updates {
         let _ = updates.send(UiUpdate::Log(guardian_message));
     }
-    for message in manager
-        .refresh()
-        .map_err(|error| std::io::Error::other(format!("HID 枚举失败：{error}")))?
-    {
-        println!("{message}");
-        if let Some(updates) = &ui_updates {
-            let _ = updates.send(UiUpdate::Log(message));
-        }
-    }
-
-    let mut buffer = [0u8; 1024];
+    manager.refresh()?;
     let mut last_scan = Instant::now();
     #[cfg(windows)]
     let mut pending_refresh = false;
-    let mut subscriptions: HashMap<std::net::SocketAddr, Subscription> = HashMap::new();
-    let mut xbox_output = XboxOutput::default();
-    xbox_output.set_button_swaps(config.swap_ab, config.swap_xy);
     let mut gyro_mouse = GyroMouse::default();
     let mut gyro_stick = GyroStick::default();
     let mut gyro_activation = GyroActivation::default();
@@ -381,24 +278,30 @@ fn run_runtime(
     let mut home_held_since: HashMap<u8, Instant> = HashMap::new();
     let mut power_off_sent: HashSet<u8> = HashSet::new();
     let mut reset_mouse_was_down = false;
-    let mut last_dsu_push = Instant::now() - Duration::from_millis(5);
     let calibration_path = config_path.with_file_name("imu-calibration.csv");
     let mut imu_calibrations = load_imu_calibrations(&calibration_path);
     let gyro_diagnostics_path = config_path.with_file_name("gyro-diagnostics.csv");
     let detailed_gyro_diagnostics_path =
         config_path.with_file_name("gyro-diagnostics-detailed.csv");
-    let mut gyro_diagnostics_initialized = false;
+    let logs = LogWorker::start(
+        gyro_diagnostics_path.clone(),
+        detailed_gyro_diagnostics_path.clone(),
+        ui_updates.clone(),
+    )?;
+    let logger = logs.sender.as_ref().unwrap();
+    let mut xbox_output =
+        OutputWorker::start(manager.wake_sender(), logger.clone(), ui_updates.clone())?;
     if config.enable_diagnostics {
-        std::fs::write(&gyro_diagnostics_path, []).ok();
-        gyro_diagnostics_initialized = true;
+        logger.send(Record::Reset(false));
     }
-    let mut detailed_gyro_diagnostics_initialized = false;
     if config.enable_detailed_gyro_diagnostics {
-        std::fs::write(&detailed_gyro_diagnostics_path, []).ok();
-        detailed_gyro_diagnostics_initialized = true;
+        logger.send(Record::Reset(true));
     }
     let mut detailed_report_counts: HashMap<u8, u64> = HashMap::new();
     let mut calibration_session: Option<CalibrationSession> = None;
+    let mut controllers = Vec::<ControllerInfo>::with_capacity(4);
+    let mut last_input = Instant::now();
+    betterjoy::hid::prioritize_input_thread();
     loop {
         #[cfg(windows)]
         if let Some(commands) = &ui_commands {
@@ -443,12 +346,11 @@ fn run_runtime(
                             }
                         }
                     }
-                    UiCommand::ApplyConfig(updated) => {
+                    UiCommand::ApplyConfig(mut updated) => {
                         if updated.enable_detailed_gyro_diagnostics
                             && !config.enable_detailed_gyro_diagnostics
                         {
-                            let _ = std::fs::write(&detailed_gyro_diagnostics_path, []);
-                            detailed_gyro_diagnostics_initialized = true;
+                            logger.send(Record::Reset(true));
                             detailed_report_counts.clear();
                             if let Some(updates) = &ui_updates {
                                 let _ = updates.send(UiUpdate::Log(format!(
@@ -458,8 +360,7 @@ fn run_runtime(
                             }
                         }
                         if updated.enable_diagnostics && !config.enable_diagnostics {
-                            let _ = std::fs::write(&gyro_diagnostics_path, []);
-                            gyro_diagnostics_initialized = true;
+                            logger.send(Record::Reset(false));
                             if let Some(updates) = &ui_updates {
                                 let _ = updates.send(UiUpdate::Log(format!(
                                     "体感诊断记录已开始：{}",
@@ -470,28 +371,34 @@ fn run_runtime(
                         if updated.dsu_listen_address != config.dsu_listen_address
                             || updated.enable_dsu != config.enable_dsu
                         {
-                            let replacement = if updated.enable_dsu {
-                                match UdpSocket::bind(&updated.dsu_listen_address).and_then(
-                                    |socket| {
-                                        socket.set_nonblocking(true)?;
-                                        Ok(socket)
-                                    },
+                            if updated.enable_dsu {
+                                match DsuWorker::start(
+                                    &updated.dsu_listen_address,
+                                    ui_updates.clone(),
                                 ) {
-                                    Ok(socket) => Some(socket),
+                                    Ok(service) => dsu_worker = Some(service),
                                     Err(error) => {
                                         if let Some(updates) = &ui_updates {
                                             let _ = updates.send(UiUpdate::Log(format!(
                                                 "DSU 地址/开关未能应用，保留原监听状态：{error}"
                                             )));
                                         }
-                                        None
+                                        updated.enable_dsu = config.enable_dsu;
+                                        updated
+                                            .dsu_listen_address
+                                            .clone_from(&config.dsu_listen_address);
                                     }
                                 }
                             } else {
-                                None
-                            };
-                            if !updated.enable_dsu || replacement.is_some() {
-                                socket = replacement;
+                                dsu_worker = None;
+                            }
+                        }
+                        if config.enable_rumble
+                            && config.enable_xbox_output
+                            && (!updated.enable_rumble || !updated.enable_xbox_output)
+                        {
+                            for pad in &controllers {
+                                manager.set_rumble(pad.slot, 0);
                             }
                         }
                         config = updated;
@@ -516,14 +423,6 @@ fn run_runtime(
                         manager.set_led_options(config.home_led_on, config.use_incremental_lights);
                         let guardian =
                             manager.set_hide_physical_controller(config.hide_physical_controller);
-                        xbox_output.set_button_swaps(config.swap_ab, config.swap_xy);
-                        if !config.enable_xbox_output {
-                            for message in xbox_output.update(&[]) {
-                                if let Some(updates) = &ui_updates {
-                                    let _ = updates.send(UiUpdate::Log(message));
-                                }
-                            }
-                        }
                         gyro_mouse.reset();
                         gyro_stick.reset();
                         gyro_activation.reset();
@@ -586,25 +485,46 @@ fn run_runtime(
         // and makes the mouse freeze periodically when no controller is
         // connected. New controllers are discovered on demand through the
         // window's device-arrival notifications and the "添加手柄" button.
-        // Apply per-controller manual IMU calibration before polling.
-        let biased = manager.controllers();
-        for pad in biased.iter().filter(|pad| pad.state.connected) {
-            let key = mac_key(pad.mac);
-            let manual = imu_calibrations.get(&key).copied().unwrap_or(ZERO_IMU_BIAS);
-            let _ = manager.update_imu_bias(pad.mac, manual.0, manual.1);
+        // Devices attach only on refresh. Live calibration updates are applied directly.
+        if let Some(messages) = manager.finish_refresh() {
+            if let Some(updates) = &ui_updates {
+                for message in messages {
+                    let _ = updates.send(UiUpdate::Log(message));
+                }
+            }
+            manager.snapshot_into(&mut controllers);
+            for pad in controllers.iter().filter(|pad| pad.state.connected) {
+                let key = mac_key(pad.mac);
+                let manual = imu_calibrations.get(&key).copied().unwrap_or(ZERO_IMU_BIAS);
+                let _ = manager.update_imu_bias(pad.mac, manual.0, manual.1);
+            }
         }
-        for message in manager.poll(Duration::from_millis(1)) {
+        let wait = if controllers.is_empty() {
+            10
+        } else if last_input.elapsed() >= Duration::from_millis(50) {
+            4
+        } else {
+            1
+        };
+        for message in manager.poll(Duration::from_millis(wait)) {
             eprintln!("{message}");
             if let Some(updates) = &ui_updates {
                 let _ = updates.send(UiUpdate::Log(message));
             }
         }
-        let mut controllers = manager.controllers();
-        let physical_sticks: HashMap<u8, [[f32; 2]; 2]> = controllers
+        manager.snapshot_into(&mut controllers);
+        if controllers
             .iter()
-            .filter(|pad| pad.state.connected)
-            .map(|pad| (pad.slot, pad.state.sticks))
-            .collect();
+            .any(|p| manager.input_times(p.slot).is_some())
+        {
+            last_input = Instant::now();
+        }
+        let physical_sticks = config.enable_detailed_gyro_diagnostics.then(|| {
+            controllers
+                .iter()
+                .map(|pad| pad.state.sticks)
+                .collect::<Vec<_>>()
+        });
         let now = Instant::now();
         if let Some(session) = calibration_session.as_mut() {
             let pad = controllers
@@ -700,15 +620,15 @@ fn run_runtime(
             }
         }
         {
-            let active_slots: HashSet<u8> = controllers
-                .iter()
-                .filter(|pad| pad.state.connected)
-                .map(|pad| pad.slot)
-                .collect();
-            last_buttons.retain(|slot, _| active_slots.contains(slot));
-            last_activity.retain(|slot, _| active_slots.contains(slot));
-            home_held_since.retain(|slot, _| active_slots.contains(slot));
-            power_off_sent.retain(|slot| active_slots.contains(slot));
+            let active = |slot: &u8| {
+                controllers
+                    .iter()
+                    .any(|pad| pad.state.connected && pad.slot == *slot)
+            };
+            last_buttons.retain(|slot, _| active(slot));
+            last_activity.retain(|slot, _| active(slot));
+            home_held_since.retain(|slot, _| active(slot));
+            power_off_sent.retain(active);
         }
         // 重新居中只属于体感鼠标模式；右/左摇杆模式下不触碰系统鼠标。
         let reset_down = config.gyro_output_mode == GyroOutputMode::Mouse
@@ -737,11 +657,30 @@ fn run_runtime(
         } else {
             gyro_stick.reset();
         }
-        if config.enable_detailed_gyro_diagnostics {
-            if !detailed_gyro_diagnostics_initialized {
-                let _ = std::fs::write(&detailed_gyro_diagnostics_path, []);
-                detailed_gyro_diagnostics_initialized = true;
+        let mappings = [
+            runtime_mapping(config.capture),
+            runtime_mapping(config.home),
+        ];
+        keymaps.retain(|slot, keymap| {
+            if controllers
+                .iter()
+                .any(|pad| pad.state.connected && pad.slot == *slot)
+            {
+                true
+            } else {
+                pending_key_events.extend(keymap.disconnect());
+                false
             }
+        });
+        for controller in controllers.iter_mut().filter(|pad| pad.state.connected) {
+            let pressed = special_button_state(controller);
+            let keymap = keymaps.entry(controller.slot).or_default();
+            pending_key_events.extend(keymap.update(pressed, mappings));
+            controller.state.buttons |= keymap.target_button_mask();
+        }
+        // Submit immediately after mapping, before UI, diagnostics and SendInput.
+        xbox_output.update(&controllers, &config, &mut manager)?;
+        if let Some(physical_sticks) = physical_sticks {
             let timestamp_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -752,7 +691,9 @@ fn run_runtime(
                 "raw"
             };
             let diagnostics = manager.diagnostics();
-            for (controller, diagnostic) in controllers.iter().zip(diagnostics) {
+            for ((controller, diagnostic), physical) in
+                controllers.iter().zip(diagnostics).zip(physical_sticks)
+            {
                 if !controller.state.connected || controller.state.motion_timestamp_us == 0 {
                     continue;
                 }
@@ -763,23 +704,20 @@ fn run_runtime(
                     continue;
                 }
                 *last = controller.state.motion_timestamp_us;
-                let physical = physical_sticks
-                    .get(&controller.slot)
-                    .copied()
-                    .unwrap_or([[0.0; 2]; 2]);
-                if let Err(error) = append_detailed_gyro_diagnostic_row(
-                    &detailed_gyro_diagnostics_path,
+                logger.send(Record::Detail(
                     timestamp_ms,
                     mode,
                     gyro_active,
-                    &config,
-                    controller,
+                    controller.clone(),
+                    diagnostic,
                     physical,
-                    &diagnostic,
-                ) {
-                    eprintln!("高详细度体感诊断 CSV 写入失败：{error}");
-                    break;
-                }
+                    [
+                        config.gyro_stick_sensitivity_x,
+                        config.gyro_stick_sensitivity_y,
+                        config.gyro_stick_reduction,
+                        config.ahrs_beta,
+                    ],
+                ));
             }
         }
         #[cfg(windows)]
@@ -788,30 +726,6 @@ fn run_runtime(
                 let _ = updates.send(UiUpdate::Controllers(controllers.clone()));
             }
             last_ui_update = Instant::now();
-        }
-        let mappings = [
-            runtime_mapping(config.capture),
-            runtime_mapping(config.home),
-        ];
-        let active_slots: HashSet<_> = controllers
-            .iter()
-            .filter(|controller| controller.state.connected)
-            .map(|controller| controller.slot)
-            .collect();
-        keymaps.retain(|slot, keymap| {
-            if active_slots.contains(slot) {
-                true
-            } else {
-                pending_key_events.extend(keymap.disconnect());
-                false
-            }
-        });
-        for controller in controllers.iter_mut().filter(|pad| pad.state.connected) {
-            let pressed = special_button_state(controller);
-            let keymap = keymaps.entry(controller.slot).or_default();
-            let events = keymap.update(pressed, mappings);
-            pending_key_events.extend(events);
-            controller.state.buttons |= keymap.target_button_mask();
         }
         if !pending_key_events.is_empty() && Instant::now() >= next_keyinput_retry {
             let events: Vec<_> = pending_key_events.iter().copied().collect();
@@ -848,23 +762,9 @@ fn run_runtime(
         } else {
             gyro_mouse.reset();
         }
-        if config.enable_xbox_output {
-            for message in xbox_output.update(&controllers) {
-                println!("{message}");
-            }
-            for (slot, amplitude) in xbox_output.take_rumble() {
-                if config.enable_rumble {
-                    manager.set_rumble(slot, amplitude);
-                }
-            }
-        }
         if config.enable_diagnostics
             && last_diagnostics.elapsed() >= Duration::from_millis(config.diagnostics_interval_ms)
         {
-            if !gyro_diagnostics_initialized {
-                let _ = std::fs::write(&gyro_diagnostics_path, []);
-                gyro_diagnostics_initialized = true;
-            }
             let timestamp_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -896,74 +796,20 @@ fn run_runtime(
                     controller.state.gyro[2],
                     controller.state.battery,
                 );
-                println!("{line}");
-                if let Err(error) = append_gyro_diagnostic_row(
-                    &gyro_diagnostics_path,
+                logger.send(Record::Summary(
                     timestamp_ms,
                     mode,
                     gyro_active,
-                    controller,
-                    &diagnostics,
-                ) {
-                    eprintln!("体感诊断 CSV 写入失败：{error}");
-                }
-                if let Some(updates) = &ui_updates {
-                    let _ = updates.send(UiUpdate::Log(line));
-                }
+                    controller.clone(),
+                    diagnostics,
+                    line,
+                ));
             }
             last_diagnostics = Instant::now();
         }
 
-        if let Some(socket) = &socket {
-            match socket.recv_from(&mut buffer) {
-                Ok((length, peer)) => {
-                    let request = match dsu::decode(&buffer[..length]) {
-                        Ok(packet) => packet,
-                        Err(_) => continue,
-                    };
-                    if request.message_type == dsu::PAD_DATA_REQUEST {
-                        let subscription = subscriptions.entry(peer).or_default();
-                        if !subscription.update(&request.payload) {
-                            subscriptions.remove(&peer);
-                        }
-                    }
-                    for bytes in dsu::respond(&request, server_id, &controllers) {
-                        let _ = socket.send_to(&bytes, peer);
-                    }
-                }
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        || error.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    // Keep the loop moving so active DSU subscriptions receive
-                    // reports even when no new request arrives this tick.
-                }
-                Err(error) => return Err(error),
-            }
-
-            subscriptions.retain(|_, subscription| {
-                subscription.last_seen.elapsed() < Duration::from_secs(5)
-            });
-            if last_dsu_push.elapsed() >= Duration::from_millis(5) {
-                for (peer, subscription) in &subscriptions {
-                    for controller in controllers.iter().filter(|pad| subscription.wants(pad)) {
-                        let counter = (controller.state.motion_timestamp_us / 5_000) as u32;
-                        let request = dsu::Packet {
-                            protocol_version: dsu::MAX_PROTOCOL_VERSION,
-                            client_id: 0,
-                            message_type: dsu::PAD_DATA_REQUEST,
-                            payload: Vec::new(),
-                        };
-                        let bytes =
-                            dsu::pad_data_response(&request, server_id, controller, counter);
-                        let _ = socket.send_to(&bytes, peer);
-                    }
-                }
-                last_dsu_push = Instant::now();
-            }
-        }
-        if controllers.iter().all(|pad| !pad.state.connected) {
-            thread::sleep(Duration::from_millis(1));
+        if let Some(service) = &dsu_worker {
+            service.publish(&controllers);
         }
     }
 }

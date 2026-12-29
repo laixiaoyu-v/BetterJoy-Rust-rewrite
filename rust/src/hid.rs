@@ -1,6 +1,13 @@
 //! Windows HID discovery and Nintendo Switch controller initialization.
 
+use crossbeam_queue::ArrayQueue;
 use std::collections::HashSet;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use hidapi::{HidApi, HidDevice, HidError};
@@ -56,12 +63,249 @@ const SUBCOMMAND_READ_ATTEMPTS: usize = 10;
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(5);
 const MODE_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Raise only the calling input thread by one level, keeping the process class unchanged.
+pub fn prioritize_input_thread() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        // SAFETY: the pseudo-handle is used immediately on its owning thread.
+        if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } == 0 {
+            eprintln!(
+                "无法提高输入线程优先级：{}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 /// Minimal HID handle surface so disconnect/reconnect bookkeeping can be
 /// tested without physical hardware.
 trait HidIo {
+    fn feedback(&self, data: &[u8]) -> Result<Option<WriteCompletion>, HidError> {
+        self.write(data).map(|_| None)
+    }
+    fn resume_input(&mut self) {}
+    fn buffered(&self) -> bool {
+        false
+    }
+    fn read_input(&self, buf: &mut [u8], timeout_ms: i32) -> Result<(usize, Instant), HidError> {
+        self.read_timeout(buf, timeout_ms)
+            .map(|n| (n, Instant::now()))
+    }
     fn read_timeout(&self, buf: &mut [u8], timeout_ms: i32) -> Result<usize, HidError>;
     fn write(&self, data: &[u8]) -> Result<usize, HidError>;
     fn set_blocking_mode(&self, blocking: bool) -> Result<(), HidError>;
+}
+
+struct InputFrame {
+    data: [u8; INPUT_REPORT_BUFFER_LEN],
+    len: usize,
+    received: Instant,
+}
+
+type WriteCompletion = Receiver<Result<usize, HidError>>;
+
+struct WriteRequest {
+    wake_on_completion: bool,
+    data: Vec<u8>,
+    reply: mpsc::Sender<Result<usize, HidError>>,
+}
+
+fn complete_write(device: &dyn HidIo, req: WriteRequest, notify: &SyncSender<()>) {
+    let result = device.write(&req.data).and_then(|n| {
+        if n >= req.data.len() {
+            Ok(n)
+        } else {
+            Err(HidError::HidApiError {
+                message: format!("HID 写入不完整：{n}/{}", req.data.len()),
+            })
+        }
+    });
+    let _ = req.reply.send(result);
+    if req.wake_on_completion {
+        let _ = notify.try_send(());
+    }
+}
+
+// One owner per handle. Both the parallel and fallback paths serialize writes.
+struct HidReader {
+    frames: Arc<ArrayQueue<Result<InputFrame, HidError>>>,
+    stop: Arc<AtomicBool>,
+    writer: Option<thread::JoinHandle<()>>,
+    writes: Option<mpsc::Sender<WriteRequest>>,
+    worker: Option<thread::JoinHandle<()>>,
+    wake: SyncSender<()>,
+}
+
+impl HidReader {
+    fn start(
+        device: impl HidIo + Send + 'static,
+        output: Option<Box<dyn HidIo + Send>>,
+        wake: SyncSender<()>,
+    ) -> std::io::Result<Self> {
+        let frames = Arc::new(ArrayQueue::new(32));
+        let tx = frames.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let (writes, commands) = mpsc::channel::<WriteRequest>();
+        let (writer, commands) = if let Some(output) = output {
+            let notify = wake.clone();
+            (
+                Some(
+                    thread::Builder::new()
+                        .name("betterjoy-hid-write".into())
+                        .spawn(move || {
+                            for req in commands {
+                                complete_write(&*output, req, &notify);
+                            }
+                        })?,
+                ),
+                None,
+            )
+        } else {
+            (None, Some(commands))
+        };
+        let notify = wake.clone();
+        let worker = thread::Builder::new()
+            .name("betterjoy-hid".into())
+            .spawn(move || {
+                prioritize_input_thread();
+                // windows-native keeps ReadFile OVERLAPPED pending across timeouts.
+                // With a separate output handle the timeout only bounds shutdown.
+                let timeout = if commands.is_some() { 2 } else { 16 };
+                let mut pending = None;
+                while !stopping.load(Ordering::Acquire) {
+                    if let Some(commands) = &commands {
+                        if let Ok(req) = commands.try_recv() {
+                            complete_write(&device, req, &notify);
+                        }
+                    }
+                    let frame = if let Some(frame) = pending.take() {
+                        frame
+                    } else {
+                        let mut data = [0; INPUT_REPORT_BUFFER_LEN];
+                        match device.read_timeout(&mut data, timeout) {
+                            Ok(0) => continue,
+                            Ok(len) => Ok(InputFrame {
+                                data,
+                                len,
+                                received: Instant::now(),
+                            }),
+                            Err(e) => Err(e),
+                        }
+                    };
+                    let failed = frame.is_err();
+                    match tx.push(frame) {
+                        Ok(()) => {
+                            let _ = notify.try_send(());
+                            if failed {
+                                break;
+                            }
+                        }
+                        Err(frame) => {
+                            // Never block a synchronous write behind a full input queue.
+                            pending = Some(frame);
+                            thread::park_timeout(Duration::from_millis(1));
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            writer,
+            frames,
+            writes: Some(writes),
+            worker: Some(worker),
+            wake,
+        })
+    }
+
+    fn enqueue(&self, data: &[u8], wake_on_completion: bool) -> Result<WriteCompletion, HidError> {
+        let (reply, result) = mpsc::channel();
+        self.writes
+            .as_ref()
+            .ok_or_else(Self::stopped)?
+            .send(WriteRequest {
+                wake_on_completion,
+                data: data.to_vec(),
+                reply,
+            })
+            .map_err(|_| Self::stopped())?;
+        if self.writer.is_none() {
+            if let Some(worker) = &self.worker {
+                worker.thread().unpark();
+            }
+        }
+        Ok(result)
+    }
+
+    fn stopped() -> HidError {
+        HidError::HidApiError {
+            message: "HID 读取线程已退出".into(),
+        }
+    }
+}
+
+impl Drop for HidReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.writes.take();
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+        if let Some(worker) = self.writer.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl HidIo for HidReader {
+    fn buffered(&self) -> bool {
+        true
+    }
+    fn read_input(&self, buf: &mut [u8], _: i32) -> Result<(usize, Instant), HidError> {
+        let full = self.frames.is_full();
+        match self.frames.pop() {
+            Some(result) => {
+                if full {
+                    if let Some(worker) = &self.worker {
+                        worker.thread().unpark();
+                    }
+                }
+                let frame = result?;
+                let n = frame.len.min(buf.len());
+                buf[..n].copy_from_slice(&frame.data[..n]);
+                Ok((n, frame.received))
+            }
+            None if self.worker.as_ref().is_none_or(|w| w.is_finished()) => Err(Self::stopped()),
+            None => Ok((0, Instant::now())),
+        }
+    }
+    fn read_timeout(&self, buf: &mut [u8], ms: i32) -> Result<usize, HidError> {
+        self.read_input(buf, ms).map(|(len, _)| len)
+    }
+    fn write(&self, data: &[u8]) -> Result<usize, HidError> {
+        self.enqueue(data, false)?
+            .recv()
+            .map_err(|_| Self::stopped())?
+    }
+    fn feedback(&self, data: &[u8]) -> Result<Option<WriteCompletion>, HidError> {
+        self.enqueue(data, true).map(Some)
+    }
+    fn set_blocking_mode(&self, _: bool) -> Result<(), HidError> {
+        Err(HidError::HidApiError {
+            message: "HID 读取线程已启动".into(),
+        })
+    }
+    fn resume_input(&mut self) {
+        // A future arrival carries its own wake token. Only re-arm for backlog.
+        if !self.frames.is_empty() {
+            let _ = self.wake.try_send(());
+        }
+    }
 }
 
 impl HidIo for HidDevice {
@@ -70,7 +314,14 @@ impl HidIo for HidDevice {
     }
 
     fn write(&self, data: &[u8]) -> Result<usize, HidError> {
-        HidDevice::write(self, data)
+        // hidapi 2.6.7 windows-native returns Ok(0) for synchronous WriteFile success.
+        HidDevice::write(self, data).map(|n| {
+            if cfg!(windows) && n == 0 {
+                data.len()
+            } else {
+                n
+            }
+        })
     }
 
     fn set_blocking_mode(&self, blocking: bool) -> Result<(), HidError> {
@@ -222,6 +473,9 @@ pub struct ConnectedController {
     /// Latest requested rumble amplitude (0..=255); only the newest value is
     /// kept until the next `poll` writes it to the HID handle.
     pending_rumble: Option<u8>,
+    feedback_in_flight: Option<WriteCompletion>,
+    fresh_input: Option<Instant>,
+    dequeued_at: Option<Instant>,
     /// Player/HOME LED bitmask queued right after connection (subcommand 0x30).
     pending_led: Option<u8>,
     /// Request to send HCI power-off (subcommand 0x06) and release the pad.
@@ -266,11 +520,29 @@ pub struct ControllerDiagnostics {
 }
 
 pub struct ControllerManager {
-    api: HidApi,
+    wake: SyncSender<()>,
+    ready: Receiver<()>,
+    scan: Option<thread::JoinHandle<ScanResult>>,
+    rescan: bool,
     pool: ControllerPool,
     hide_physical: bool,
     hidhide_active: bool,
     blocked_devices: HashSet<String>,
+}
+
+struct PreparedPad {
+    path: Vec<u8>,
+    serial: Option<String>,
+    reader: HidReader,
+    initialized: InitializedController,
+}
+
+#[derive(Default)]
+struct ScanResult {
+    pads: Vec<PreparedPad>,
+    blocked: HashSet<String>,
+    waiting: HashSet<Vec<u8>>,
+    messages: Vec<String>,
 }
 
 struct ControllerPool {
@@ -295,7 +567,7 @@ struct ControllerPool {
 }
 
 impl ConnectedController {
-    fn handle_report(&mut self, report: &[u8]) -> Option<SubcommandReply> {
+    fn handle_report(&mut self, report: &[u8], received_at: Instant) -> Option<SubcommandReply> {
         let &report_id = report.first()?;
         // Subcommand acknowledgements are protocol traffic, not controller
         // state samples; consume them without counting them as invalid.
@@ -332,9 +604,8 @@ impl ConnectedController {
                                 sum_accel[axis] += sample.accel[axis];
                             }
                         }
-                        // Raw gyro output uses the average angular velocity of
-                        // the three 5 ms samples; the measured report dt then
-                        // reconstructs the integrated rotation.
+                        // Keep the report average for mouse, DSU and calibration.
+                        state.latest_gyro = Some(samples[2].gyro);
                         state.gyro = sum_gyro.map(|value| value / 3.0);
                         state.accel = sum_accel.map(|value| value / 3.0);
                         if self.use_filtered_imu {
@@ -365,7 +636,6 @@ impl ConnectedController {
                     state.orientation = self.motion.quaternion();
                 }
                 if report_id == REPORT_ID_STANDARD_FULL && state.motion_timestamp_us != 0 {
-                    let received_at = Instant::now();
                     if let Some(previous) = self.last_report_received_at {
                         self.last_host_interval_us = Some(
                             received_at
@@ -406,8 +676,12 @@ impl ConnectedController {
 
 impl ControllerManager {
     pub fn new() -> Result<Self, HidError> {
+        let (wake, ready) = mpsc::sync_channel(1);
         Ok(Self {
-            api: HidApi::new()?,
+            wake,
+            ready,
+            scan: None,
+            rescan: false,
             pool: ControllerPool::new(),
             hide_physical: false,
             hidhide_active: false,
@@ -445,6 +719,12 @@ impl ControllerManager {
 
     /// 移除本次运行添加的 HidHide 设备隐藏项并取消本程序白名单。
     pub fn cleanup_hidhide(&mut self) {
+        if let Some(scan) = self.scan.take() {
+            if let Ok(result) = scan.join() {
+                self.blocked_devices.extend(result.blocked);
+            }
+            self.rescan = true;
+        }
         if !self.hidhide_active {
             return;
         }
@@ -457,12 +737,84 @@ impl ControllerManager {
         self.hidhide_active = false;
     }
 
-    /// Enumerate Nintendo Switch controllers and initialize each newly found pad
-    /// for full button/stick reports. Returns user readable connection messages.
-    pub fn refresh(&mut self) -> Result<Vec<String>, HidError> {
-        self.api.refresh_devices()?;
-        let found: Vec<_> = self
-            .api
+    pub fn wake_sender(&self) -> SyncSender<()> {
+        self.wake.clone()
+    }
+
+    pub fn refresh(&mut self) -> std::io::Result<()> {
+        if self.scan.is_some() {
+            self.rescan = true;
+            return Ok(());
+        }
+        self.rescan = false;
+        let paths = self.pool.connected_paths.clone();
+        let blocked = self.blocked_devices.clone();
+        let waiting = self.pool.slot_waiting.clone();
+        let hide = self.hide_physical && self.hidhide_active;
+        let wake = self.wake.clone();
+        self.scan = Some(thread::Builder::new().name("betterjoy-scan".into()).spawn(
+            move || {
+                let result = Self::discover(paths, blocked, waiting, hide, &wake);
+                let _ = wake.try_send(());
+                result
+            },
+        )?);
+        Ok(())
+    }
+
+    /// Attach only on the input thread, before applying calibration and polling.
+    pub fn finish_refresh(&mut self) -> Option<Vec<String>> {
+        let mut messages = Vec::new();
+        if self.scan.as_ref().is_some_and(|job| job.is_finished()) {
+            match self.scan.take().unwrap().join() {
+                Ok(result) => {
+                    self.blocked_devices.extend(result.blocked);
+                    self.pool.slot_waiting = result.waiting;
+                    messages = result.messages;
+                    for pad in result.pads {
+                        if let Some(message) = self.pool.attach(
+                            pad.path.clone(),
+                            pad.serial.as_deref(),
+                            Box::new(pad.reader),
+                            pad.initialized.command_counter,
+                            pad.initialized.calibrations,
+                        ) {
+                            self.pool.queue_led_for_path(&pad.path);
+                            messages.push(message);
+                        }
+                    }
+                }
+                Err(_) => messages.push("HID 扫描线程异常退出。".into()),
+            }
+        } else if self.scan.is_some() || !self.rescan {
+            return None;
+        }
+        if self.rescan {
+            if let Err(err) = self.refresh() {
+                messages.push(format!("重新扫描失败：{err}"));
+            }
+        }
+        Some(messages)
+    }
+
+    fn discover(
+        paths: HashSet<Vec<u8>>,
+        mut blocked: HashSet<String>,
+        mut waiting: HashSet<Vec<u8>>,
+        hide: bool,
+        wake: &SyncSender<()>,
+    ) -> ScanResult {
+        let api = match HidApi::new() {
+            Ok(api) => api,
+            Err(error) => {
+                return ScanResult {
+                    messages: vec![format!("HID 枚举失败：{error}")],
+                    ..Default::default()
+                }
+            }
+        };
+        let mut pads = Vec::new();
+        let found: Vec<_> = api
             .device_list()
             .filter_map(|device| {
                 if device.vendor_id() != NINTENDO_VENDOR_ID
@@ -483,25 +835,25 @@ impl ControllerManager {
             found.iter().map(|entry| entry.0.clone()).collect();
         let mut messages = Vec::new();
         for (path_bytes, path, serial, product_id) in found {
-            if self.pool.connected_paths.contains(&path_bytes) {
+            if paths.contains(&path_bytes) {
                 continue;
             }
-            if first_free_slot(&self.pool.connected).is_none() {
-                if self.pool.slot_waiting.insert(path_bytes.clone()) {
+            if paths.len() + pads.len() >= 4 {
+                if waiting.insert(path_bytes.clone()) {
                     messages.push(format!(
                         "手柄槽位已满（最多支持 4 个），暂不连接 PID {product_id:04X} 手柄。"
                     ));
                 }
                 continue;
             }
-            self.pool.slot_waiting.remove(&path_bytes);
-            if self.hide_physical && self.hidhide_active {
+            waiting.remove(&path_bytes);
+            if hide {
                 let path_text = path.to_string_lossy();
                 if let Some(device) = crate::hidhide::instance_path_from_interface(&path_text) {
-                    if !self.blocked_devices.contains(&device) {
+                    if !blocked.contains(&device) {
                         match crate::hidhide::hide_device(&device) {
                             Ok(()) => {
-                                self.blocked_devices.insert(device.clone());
+                                blocked.insert(device.clone());
                                 messages.push(format!("已通过 HidHide 屏蔽原手柄：{device}"));
                             }
                             Err(error) => {
@@ -511,14 +863,14 @@ impl ControllerManager {
                     }
                 }
             }
-            let device = match self.api.open_path(&path) {
-                Ok(device) => Box::new(device) as Box<dyn HidIo>,
+            let device = match api.open_path(&path) {
+                Ok(device) => device,
                 Err(error) => {
                     messages.push(format!("无法打开 Nintendo 手柄：{error}"));
                     continue;
                 }
             };
-            let initialized = match initialize_controller(device.as_ref()) {
+            let mut initialized = match initialize_controller(&device) {
                 Ok(initialized) => initialized,
                 Err(error) => {
                     messages.push(format!("手柄初始化失败（PID {product_id:04X}）：{error}"));
@@ -526,30 +878,77 @@ impl ControllerManager {
                 }
             };
 
-            if let Some(message) = self.pool.attach(
-                path_bytes.clone(),
-                serial.as_deref(),
-                device,
-                initialized.command_counter,
-                initialized.calibrations,
-            ) {
-                self.pool.queue_led_for_path(&path_bytes);
-                messages.push(message);
-            }
+            // Windows can return a metadata-only handle on denied write access.
+            // Verify it with a neutral packet before selecting the split path.
+            let output = match api.open_path(&path).and_then(|handle| {
+                let packet = build_rumble_packet(
+                    initialized.command_counter,
+                    &encode_switch_rumble(0, 40.0, 120.0),
+                );
+                if HidIo::write(&handle, &packet)? < packet.len() {
+                    return Err(HidError::HidApiError {
+                        message: "独立句柄试写不完整".into(),
+                    });
+                }
+                initialized.command_counter = initialized.command_counter.wrapping_add(1) & 0x0f;
+                Ok(handle)
+            }) {
+                Ok(handle) => {
+                    messages.push("HID 已启用独立读写句柄。".into());
+                    Some(Box::new(handle) as Box<dyn HidIo + Send>)
+                }
+                Err(error) => {
+                    messages.push(format!("HID 已回退到单句柄读写：{error}"));
+                    None
+                }
+            };
+            let reader = match HidReader::start(device, output, wake.clone()) {
+                Ok(reader) => reader,
+                Err(error) => {
+                    messages.push(format!("无法启动 HID 读取线程：{error}"));
+                    continue;
+                }
+            };
+            pads.push(PreparedPad {
+                path: path_bytes,
+                serial,
+                reader,
+                initialized,
+            });
         }
-        self.pool
-            .slot_waiting
-            .retain(|path| discovered_paths.contains(path));
-        Ok(messages)
+        waiting.retain(|path| discovered_paths.contains(path));
+        ScanResult {
+            pads,
+            blocked,
+            waiting,
+            messages,
+        }
     }
 
-    /// Poll every open HID handle once, updating its current normalized state.
+    /// Wait once for any pad, then drain all readers without serial waits.
     pub fn poll(&mut self, timeout: Duration) -> Vec<String> {
-        self.pool.poll(timeout)
+        if !self.pool.connected.iter().any(|pad| {
+            pad.pending_power_off
+                || (pad.feedback_in_flight.is_none()
+                    && (pad.pending_led.is_some() || pad.pending_rumble.is_some()))
+        }) {
+            let _ = self.ready.recv_timeout(timeout);
+        }
+        self.pool.poll(Duration::ZERO)
+    }
+
+    pub fn input_times(&self, slot: u8) -> Option<(Instant, Instant)> {
+        let pad = self.pool.connected.iter().find(|c| c.info.slot == slot)?;
+        Some((pad.fresh_input?, pad.dequeued_at?))
     }
 
     pub fn controllers(&self) -> Vec<ControllerInfo> {
         self.pool.controllers()
+    }
+
+    pub fn snapshot_into(&self, controllers: &mut Vec<ControllerInfo>) {
+        controllers.clear();
+        controllers.extend(self.pool.connected.iter().map(|pad| pad.info.clone()));
     }
 
     /// Configure whether fused orientation is produced. Disabling skips the
@@ -783,6 +1182,9 @@ impl ControllerPool {
             device,
             output_counter: command_counter,
             pending_rumble: None,
+            feedback_in_flight: None,
+            fresh_input: None,
+            dequeued_at: None,
             pending_led: None,
             pending_power_off: false,
             simple_mode: false,
@@ -825,7 +1227,8 @@ impl ControllerPool {
         let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
         let mut messages = Vec::new();
         let mut dropped = Vec::new();
-        for controller in &mut self.connected {
+        'pads: for controller in &mut self.connected {
+            controller.fresh_input = None;
             if std::mem::take(&mut controller.pending_power_off) {
                 let packet = build_subcommand_packet_with_data(
                     controller.output_counter,
@@ -850,57 +1253,99 @@ impl ControllerPool {
                 dropped.push(controller.path.clone());
                 continue;
             }
-            if let Some(led_mask) = controller.pending_led.take() {
-                let packet = build_subcommand_packet_with_data(
-                    controller.output_counter,
-                    SUBCMD_SET_PLAYER_LIGHTS,
-                    &[led_mask],
-                );
-                controller.output_counter = controller.output_counter.wrapping_add(1) & 0x0f;
-                let packet_len = OUTPUT_SUBCOMMAND_HEADER_LEN + 1;
-                if let Err(error) = controller.device.write(&packet[..packet_len]) {
-                    messages.push(format!(
-                        "控制器 {} LED 设置失败，已断开：{error}",
-                        controller.info.slot
-                    ));
-                    dropped.push(controller.path.clone());
-                    continue;
+            // Only one feedback write can be outstanding. While it runs, keep
+            // the latest rumble level (including zero) and continue reading.
+            if let Some(done) = controller.feedback_in_flight.take() {
+                match done.try_recv() {
+                    Ok(Ok(_)) => (),
+                    Err(mpsc::TryRecvError::Empty) => controller.feedback_in_flight = Some(done),
+                    failed => {
+                        messages.push(format!(
+                            "控制器 {} 反馈写入失败，已断开：{failed:?}",
+                            controller.info.slot
+                        ));
+                        dropped.push(controller.path.clone());
+                        continue;
+                    }
                 }
             }
-            if let Some(amplitude) = controller.pending_rumble.take() {
-                let rumble =
-                    encode_switch_rumble(amplitude, self.rumble_low_hz, self.rumble_high_hz);
-                let packet = build_rumble_packet(controller.output_counter, &rumble);
-                controller.output_counter = controller.output_counter.wrapping_add(1) & 0x0f;
-                if let Err(error) = controller.device.write(&packet) {
-                    messages.push(format!("手柄震动写入失败，已断开：{error}"));
-                    dropped.push(controller.path.clone());
-                    continue;
-                }
-            }
-            let mut report = [0u8; INPUT_REPORT_BUFFER_LEN];
-            match controller.device.read_timeout(&mut report, timeout_ms) {
-                Ok(0) => {}
-                Ok(length) => {
-                    if let Some(reply) = controller.handle_report(&report[..length]) {
-                        if !controller.mode_reassert_response_reported {
-                            let result = match reply {
-                                SubcommandReply::Ack => "已确认",
-                                SubcommandReply::Nack => "被拒绝",
-                            };
+            if controller.feedback_in_flight.is_none() {
+                if let Some(led_mask) = controller.pending_led.take() {
+                    let packet = build_subcommand_packet_with_data(
+                        controller.output_counter,
+                        SUBCMD_SET_PLAYER_LIGHTS,
+                        &[led_mask],
+                    );
+                    controller.output_counter = controller.output_counter.wrapping_add(1) & 0x0f;
+                    let packet_len = OUTPUT_SUBCOMMAND_HEADER_LEN + 1;
+                    match controller.device.feedback(&packet[..packet_len]) {
+                        Ok(done) => controller.feedback_in_flight = done,
+                        Err(error) => {
                             messages.push(format!(
-                                "控制器 {} 重申 0x30 完整报告模式{result}。",
+                                "控制器 {} LED 设置失败，已断开：{error}",
                                 controller.info.slot
                             ));
-                            controller.mode_reassert_response_reported = true;
+                            dropped.push(controller.path.clone());
+                            continue;
                         }
                     }
                 }
-                Err(error) => {
-                    messages.push(format!("手柄已断开：{error}"));
-                    dropped.push(controller.path.clone());
-                    // Do not send mode-switch writes to a handle that just failed.
-                    continue;
+            }
+            if controller.feedback_in_flight.is_none() {
+                if let Some(amplitude) = controller.pending_rumble.take() {
+                    let rumble =
+                        encode_switch_rumble(amplitude, self.rumble_low_hz, self.rumble_high_hz);
+                    let packet = build_rumble_packet(controller.output_counter, &rumble);
+                    controller.output_counter = controller.output_counter.wrapping_add(1) & 0x0f;
+                    match controller.device.feedback(&packet) {
+                        Ok(done) => controller.feedback_in_flight = done,
+                        Err(error) => {
+                            messages.push(format!("手柄震动写入失败，已断开：{error}"));
+                            dropped.push(controller.path.clone());
+                            continue;
+                        }
+                    }
+                }
+            }
+            let mut report = [0u8; INPUT_REPORT_BUFFER_LEN];
+            // Bound each batch for fairness. Surface every button edge to the
+            // output loop, but integrate all queued motion in chronological order.
+            let budget = if controller.device.buffered() { 16 } else { 1 };
+            for index in 0..budget {
+                match controller.device.read_input(&mut report, timeout_ms) {
+                    Ok((0, _)) => break,
+                    Ok((length, received)) => {
+                        let dequeued_at = Instant::now();
+                        let buttons = controller.info.state.buttons;
+                        let before = controller.reports_received;
+                        if let Some(reply) = controller.handle_report(&report[..length], received) {
+                            if !controller.mode_reassert_response_reported {
+                                let result = match reply {
+                                    SubcommandReply::Ack => "已确认",
+                                    SubcommandReply::Nack => "被拒绝",
+                                };
+                                messages.push(format!(
+                                    "控制器 {} 重申 0x30 完整报告模式{result}。",
+                                    controller.info.slot
+                                ));
+                                controller.mode_reassert_response_reported = true;
+                            }
+                        }
+                        if controller.reports_received != before {
+                            controller.fresh_input = Some(received);
+                            controller.dequeued_at = Some(dequeued_at);
+                        }
+                        if controller.info.state.buttons != buttons || index + 1 == budget {
+                            controller.device.resume_input();
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        messages.push(format!("手柄已断开：{error}"));
+                        dropped.push(controller.path.clone());
+                        // Do not send mode-switch writes to a handle that just failed.
+                        continue 'pads;
+                    }
                 }
             }
             if controller.simple_mode
@@ -2017,6 +2462,38 @@ mod tests {
     }
 
     #[test]
+    fn in_flight_feedback_keeps_input_moving_and_preserves_rumble_stop() {
+        let mut pool = ControllerPool::new();
+        let probe = attach_fake(&mut pool, b"busy".to_vec(), vec![imu_full_report(3, 100)]);
+        let (reply, completion) = mpsc::channel();
+        pool.connected[0].feedback_in_flight = Some(completion);
+        pool.set_rumble(0, 200);
+        assert!(pool.poll(Duration::ZERO).is_empty());
+        assert!(probe.writes.borrow().is_empty());
+        assert!(pool.connected[0].fresh_input.is_some());
+        pool.set_rumble(0, 0);
+        reply.send(Ok(12)).unwrap();
+        assert!(pool.poll(Duration::ZERO).is_empty());
+        assert!(pool.connected[0].fresh_input.is_none());
+        assert_eq!(probe.writes.borrow().len(), 1);
+        assert_eq!(
+            &probe.writes.borrow()[0][2..10],
+            &encode_switch_rumble(0, 40.0, 120.0)
+        );
+    }
+
+    #[test]
+    fn feedback_failure_releases_controller() {
+        let mut pool = ControllerPool::new();
+        let _probe = attach_fake(&mut pool, b"failed".to_vec(), vec![]);
+        let (reply, completion) = mpsc::channel();
+        pool.connected[0].feedback_in_flight = Some(completion);
+        reply.send(Err(disconnect_error())).unwrap();
+        assert_eq!(pool.poll(Duration::ZERO).len(), 1);
+        assert!(pool.connected.is_empty());
+    }
+
+    #[test]
     fn poll_coalesces_pending_rumble_sends_rumble_only_packets_and_advances_counter() {
         let mut pool = ControllerPool::new();
         let probe = attach_fake(&mut pool, b"rumble".to_vec(), vec![]);
@@ -2094,6 +2571,166 @@ mod tests {
 
     /// Build a 49-byte 0x30 report with a timer tick (5 ms units), gravity on
     /// +Z and an optional +Z gyro sample.
+    struct BurstHid {
+        reports: std::cell::RefCell<std::collections::VecDeque<ReadResult>>,
+        consumed: mpsc::Sender<()>,
+    }
+
+    impl HidIo for BurstHid {
+        fn read_timeout(&self, buf: &mut [u8], ms: i32) -> Result<usize, HidError> {
+            if let Some(report) = self.reports.borrow_mut().pop_front() {
+                let data = report?;
+                buf[..data.len()].copy_from_slice(&data);
+                let _ = self.consumed.send(());
+                return Ok(data.len());
+            }
+            thread::sleep(Duration::from_millis(ms as u64));
+            Ok(0)
+        }
+        fn write(&self, data: &[u8]) -> Result<usize, HidError> {
+            Ok(data.len())
+        }
+        fn set_blocking_mode(&self, _: bool) -> Result<(), HidError> {
+            Ok(())
+        }
+    }
+
+    fn burst_reader(reports: Vec<ReadResult>) -> (HidReader, Receiver<()>) {
+        let (wake, ready) = mpsc::sync_channel(1);
+        let (consumed, reads) = mpsc::channel();
+        let count = reports.len();
+        let reader = HidReader::start(
+            BurstHid {
+                reports: std::cell::RefCell::new(reports.into()),
+                consumed,
+            },
+            None,
+            wake,
+        )
+        .unwrap();
+        for _ in 0..count {
+            reads.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        // A completed write also proves the worker serviced commands after the burst.
+        assert_eq!(reader.write(&[1, 2]).unwrap(), 2);
+        (reader, ready)
+    }
+
+    #[test]
+    fn reader_drains_motion_in_order_and_exposes_both_button_edges() {
+        let mut pressed = imu_full_report(9, 600).unwrap();
+        pressed[3] = 0x08;
+        let (reader, ready) = burst_reader(vec![
+            imu_full_report(3, 300),
+            imu_full_report(6, 300),
+            Ok(pressed),
+            imu_full_report(12, 0),
+        ]);
+        let mut pool = ControllerPool::new();
+        pool.attach(
+            b"burst".to_vec(),
+            None,
+            Box::new(reader),
+            0,
+            [StickCalibration::default(); 2],
+        )
+        .unwrap();
+        ready.try_recv().unwrap();
+        assert!(pool.poll(Duration::ZERO).is_empty());
+        assert_eq!(pool.diagnostics()[0].reports_received, 3);
+        assert_ne!(pool.controllers()[0].state.buttons, 0);
+        assert_ne!(
+            pool.controllers()[0].state.orientation,
+            [1.0, 0.0, 0.0, 0.0]
+        );
+        ready.try_recv().unwrap();
+        assert!(pool.poll(Duration::ZERO).is_empty());
+        assert_eq!(pool.controllers()[0].state.buttons, 0);
+        assert_eq!(pool.controllers()[0].state.motion_timestamp_us, 60_000);
+        assert_eq!(ready.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn only_asynchronous_writes_wake_the_input_loop() {
+        let (reader, ready) = burst_reader(vec![]);
+        assert_eq!(ready.try_recv(), Err(mpsc::TryRecvError::Empty));
+        let done = reader.feedback(&[1]).unwrap().unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(done.try_recv().unwrap().unwrap(), 1);
+    }
+
+    #[test]
+    fn parallel_reader_delivers_input_while_write_is_blocked() {
+        struct Gate {
+            signal: Receiver<()>,
+            entered: mpsc::Sender<()>,
+        }
+        impl HidIo for Gate {
+            fn read_timeout(&self, buf: &mut [u8], timeout: i32) -> Result<usize, HidError> {
+                if self
+                    .signal
+                    .recv_timeout(Duration::from_millis(timeout as u64))
+                    .is_err()
+                {
+                    return Ok(0);
+                }
+                buf[0] = 0x30;
+                Ok(1)
+            }
+            fn write(&self, data: &[u8]) -> Result<usize, HidError> {
+                self.entered.send(()).unwrap();
+                self.signal.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(data.len())
+            }
+            fn set_blocking_mode(&self, _: bool) -> Result<(), HidError> {
+                Ok(())
+            }
+        }
+        let (wake, ready) = mpsc::sync_channel(1);
+        let (entered, busy) = mpsc::channel();
+        let (input, signal) = mpsc::channel();
+        let (release, output) = mpsc::channel();
+        let reader = HidReader::start(
+            Gate {
+                signal,
+                entered: entered.clone(),
+            },
+            Some(Box::new(Gate {
+                signal: output,
+                entered,
+            })),
+            wake,
+        )
+        .unwrap();
+        let done = reader.feedback(&[1, 2]).unwrap().unwrap();
+        busy.recv_timeout(Duration::from_secs(2)).unwrap();
+        input.send(()).unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut buf = [0];
+        assert_eq!(reader.read_timeout(&mut buf, 0).unwrap(), 1);
+        assert_eq!(buf, [0x30]);
+        assert!(matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        release.send(()).unwrap();
+        assert_eq!(
+            done.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn full_reader_queue_allows_writes_and_shutdown() {
+        let (reader, _) = burst_reader((1..=33).map(|t| imu_full_report(t, 0)).collect());
+        let completion = reader.feedback(&[1, 2, 3]).unwrap().unwrap();
+        assert_eq!(
+            completion
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap(),
+            3
+        );
+        drop(reader);
+    }
+
     fn imu_full_report(timer: u8, gyro_z_raw: i16) -> ReadResult {
         let mut report = vec![0u8; FULL_REPORT_IMU_MIN_LEN];
         report[0] = REPORT_ID_STANDARD_FULL;
@@ -2160,6 +2797,47 @@ mod tests {
         assert_eq!(diagnostics[0].min_report_interval_us, Some(15_000));
         assert_eq!(diagnostics[0].average_report_interval_us, Some(15_000));
         assert_eq!(diagnostics[0].max_report_interval_us, Some(15_000));
+    }
+
+    #[test]
+    fn raw_stick_uses_latest_corrected_sample_while_shared_gyro_stays_averaged() {
+        use crate::mouse::{GyroStick, GyroStickOptions, StickTarget};
+        let mut pool = ControllerPool::new();
+        pool.use_filtered_imu = false;
+        let mut report = imu_full_report(6, 600).unwrap();
+        report[23..25].copy_from_slice(&(-300_i16).to_le_bytes());
+        report[45..47].copy_from_slice(&(-400_i16).to_le_bytes());
+        let samples = parse_standard_report_imu_samples(&report).unwrap();
+        let _probe = attach_fake(
+            &mut pool,
+            b"latest".to_vec(),
+            vec![imu_full_report(3, 0), Ok(report)],
+        );
+        let bias = [0.0, 0.02, 0.01];
+        pool.connected[0].imu_gyro_bias = bias;
+        let mut stick = GyroStick::default();
+        let options = GyroStickOptions {
+            sensitivity_x: 1.15,
+            sensitivity_y: 1.15,
+            reduction: 1.0,
+        };
+        for _ in 0..2 {
+            pool.poll(Duration::from_millis(1));
+            let mut pads = pool.controllers();
+            pads[0].state.sticks[1] = [0.5; 2];
+            stick.apply(&mut pads, StickTarget::Right, false, options);
+            let state = &pads[0].state;
+            if state.motion_timestamp_us == 15_000 {
+                continue;
+            }
+            for (axis, sensor) in [2, 1].into_iter().enumerate() {
+                let mean = samples.iter().map(|s| s.gyro[sensor]).sum::<f32>() / 3.0;
+                assert!((state.gyro[sensor] - (mean - bias[sensor])).abs() < 1e-6);
+                let expected = 0.5 - (samples[2].gyro[sensor] - bias[sensor]) * 1.15 / 2.0;
+                assert!((state.sticks[1][axis] - expected).abs() < 1e-6);
+            }
+        }
+        assert_eq!(pool.controllers()[0].state.motion_timestamp_us, 30_000);
     }
 
     #[test]

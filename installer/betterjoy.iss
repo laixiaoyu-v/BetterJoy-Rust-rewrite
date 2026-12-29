@@ -8,7 +8,7 @@
 [Setup]
 AppId={{D8D5E351-2044-4BC8-B08E-691203C8549A}
 AppName=BetterJoyR
-AppVersion=0.3.1
+AppVersion=0.4.0
 AppPublisher=BetterJoyR
 DefaultDirName={autopf}\BetterJoyR
 DefaultGroupName=BetterJoyR
@@ -52,7 +52,6 @@ Type: files; Name: "{group}\BetterJoy.lnk"
 Type: files; Name: "{autodesktop}\BetterJoy-Rust-rewrite.lnk"
 Type: files; Name: "{commonprograms}\BetterJoy-Rust-rewrite\BetterJoy-Rust-rewrite.lnk"
 Type: files; Name: "{commonprograms}\BetterJoy-Rust-rewrite\使用说明.lnk"
-Type: files; Name: "{autodesktop}\HidHide Configuration Client.lnk"
 
 [Run]
 Filename: "{app}\vendor\HidHide_1.5.230_x64.exe"; Parameters: "/exenoui /qn /norestart"; StatusMsg: "正在安装 HidHide 驱动..."; Tasks: hidhide; Check: not WizardSilent; Flags: waituntilterminated

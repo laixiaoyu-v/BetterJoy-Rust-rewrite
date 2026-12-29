@@ -1,6 +1,6 @@
 [package]
 name = "betterjoy-rust-rewrite"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "BetterJoyR: Rust rewrite of BetterJoy v7.1 Chinese personal edition"
 license = "MIT"
@@ -14,6 +14,8 @@ name = "betterjoy"
 path = "src/main.rs"
 
 [dependencies]
+crossbeam-queue = "0.3"
+arrayvec = "0.7"
 hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -24,6 +26,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Dwm",
     "Win32_System_LibraryLoader",
     "Win32_System_IO",
+    "Win32_System_Threading",
     "Win32_Storage_FileSystem",
     "Win32_UI_Controls",
     "Win32_UI_Shell",

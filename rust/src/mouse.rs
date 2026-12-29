@@ -10,11 +10,6 @@ const PIXELS_PER_RADIAN: f32 = 500.0;
 /// Per-frame dead zone expressed as angular velocity (rad/s) so it stays
 /// consistent across different report intervals (0.04 rad/s ≈ 2.3°/s).
 const DEAD_ZONE_RAD_PER_SEC: f32 = 0.04;
-/// Irori-style angular speed that produces full virtual-stick deflection.
-const STICK_MAX_RATE_DPS: f32 = 180.0;
-/// Convert the prior fused 5 ms sensitivity scale to irori-style gain.
-/// A legacy value of about 63.66 corresponds to irori sensitivity 1.0.
-const STICK_SENSITIVITY_REFERENCE: f32 = 63.661_98;
 /// Stop holding an old angular-rate sample after a missing-report gap.
 const STICK_RATE_STALE_AFTER: Duration = Duration::from_millis(30);
 const MAX_PIXELS_PER_FRAME: f32 = 200.0;
@@ -39,9 +34,9 @@ impl StickTarget {
 /// Runtime tuning for the Pro Controller's gyro-to-joystick mapping.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GyroStickOptions {
-    /// 原有摇杆灵敏度值映射为相对增益（约 63.66 = irori 1x；负值反转）。
+    /// 水平倍率：每 rad/s 对应的摇杆偏移。
     pub sensitivity_x: f32,
-    /// 原有摇杆灵敏度值映射为相对增益（默认 10.0；负值反转方向）。
+    /// 垂直倍率：每 rad/s 对应的摇杆偏移。
     pub sensitivity_y: f32,
     /// 原版 `GyroStickReduction`（默认 1.5，物理摇杆幅度除以该系数）。
     pub reduction: f32,
@@ -50,73 +45,79 @@ pub struct GyroStickOptions {
 impl Default for GyroStickOptions {
     fn default() -> Self {
         Self {
-            sensitivity_x: 40.0,
-            sensitivity_y: 10.0,
+            sensitivity_x: crate::config::DEFAULT_GYRO_STICK_SENSITIVITY_X,
+            sensitivity_y: crate::config::DEFAULT_GYRO_STICK_SENSITIVITY_Y,
             reduction: 1.5,
         }
     }
 }
 
-struct StickRateRuntime {
-    motion_timestamp_us: Option<u64>,
-    rate_dps: [f32; 2],
+struct StickSlot {
+    mac: [u8; 6],
+    fused: bool,
+    timestamp: Option<u64>,
+    pose: Option<[f32; 4]>,
+    offset: [f32; 2],
     last_sample_at: Instant,
 }
 
-impl StickRateRuntime {
-    fn new(now: Instant) -> Self {
-        Self {
-            motion_timestamp_us: None,
-            rate_dps: [0.0; 2],
-            last_sample_at: now,
-        }
-    }
-
-    fn observe_report(
+impl StickSlot {
+    fn sample(
         &mut self,
-        timestamp_us: u64,
-        sample_rate_dps: Option<[f32; 2]>,
+        pad: &ControllerInfo,
+        options: GyroStickOptions,
         now: Instant,
-    ) {
-        if self.motion_timestamp_us == Some(timestamp_us) {
-            return;
+    ) -> [f32; 2] {
+        let timestamp = pad.state.motion_timestamp_us;
+        if self.timestamp == Some(timestamp) {
+            if now.duration_since(self.last_sample_at) >= STICK_RATE_STALE_AFTER {
+                self.offset = [0.0; 2];
+            }
+            return self.offset;
         }
-        self.motion_timestamp_us = Some(timestamp_us);
         self.last_sample_at = now;
-        if let Some(rate_dps) = sample_rate_dps {
-            self.rate_dps = rate_dps;
+        let previous = self.timestamp.replace(timestamp);
+        let previous_pose = self.pose;
+        if self.fused {
+            self.pose = normalized_orientation(pad.state.orientation);
         }
-    }
-
-    fn tick(&mut self, now: Instant) -> [f32; 2] {
-        if now.duration_since(self.last_sample_at) >= STICK_RATE_STALE_AFTER {
-            self.rate_dps = [0.0; 2];
+        self.offset = [0.0; 2];
+        let Some(previous) = previous else {
+            return self.offset;
+        };
+        if !self.fused && (timestamp == 0 || previous == 0) {
+            return self.offset;
         }
-        self.rate_dps
+        let wrap = MOTION_TIMESTAMP_WRAP_US;
+        let dt_us = (timestamp % wrap + wrap - previous % wrap) % wrap;
+        if dt_us == 0 || dt_us > MAX_MOTION_DT_US {
+            return self.offset;
+        }
+        let [yaw, pitch] = if self.fused {
+            let (Some(from), Some(to)) = (previous_pose, self.pose) else {
+                return self.offset;
+            };
+            let dt = dt_us as f32 / 1_000_000.0;
+            quaternion_delta_yaw_pitch(from, to).map(|angle| angle / dt)
+        } else {
+            let gyro = pad.state.latest_gyro.unwrap_or(pad.state.gyro);
+            [gyro[2], gyro[1]]
+        };
+        self.offset = [-yaw * options.sensitivity_x, -pitch * options.sensitivity_y];
+        self.offset
     }
-}
-
-fn rate_to_stick_offset(rate_dps: f32, sensitivity: f32) -> f32 {
-    rate_dps / STICK_MAX_RATE_DPS * (sensitivity / STICK_SENSITIVITY_REFERENCE)
 }
 
 #[derive(Default)]
 pub struct GyroStick {
-    tracker: PoseTracker,
-    raw_timestamps: std::collections::HashMap<u8, u64>,
-    /// Per-slot angular-rate filter and stale-report handling.
-    rate: HashMap<u8, StickRateRuntime>,
-    slot_macs: HashMap<u8, [u8; 6]>,
+    slots: HashMap<u8, StickSlot>,
 }
 
 impl GyroStick {
     /// Forget all motion baselines while gyro-to-stick is disabled or its
     /// mode/configuration changes.
     pub fn reset(&mut self) {
-        self.tracker.previous_poses.clear();
-        self.raw_timestamps.clear();
-        self.rate.clear();
-        self.slot_macs.clear();
+        self.slots.clear();
     }
 
     /// Add each controller's yaw/pitch rate to its chosen stick using a
@@ -155,50 +156,26 @@ impl GyroStick {
         } else {
             GyroStickOptions::default().reduction
         };
-        let mut active = HashSet::new();
-        for controller in controllers.iter_mut() {
-            if !controller.state.connected {
-                continue;
-            }
-            let slot = controller.slot;
-            active.insert(slot);
-            if self
-                .slot_macs
-                .insert(slot, controller.mac)
-                .is_some_and(|previous| previous != controller.mac)
-            {
-                self.tracker.previous_poses.remove(&slot);
-                self.raw_timestamps.remove(&slot);
-                self.rate.remove(&slot);
-            }
-            let timestamp_us = controller.state.motion_timestamp_us;
-            let physical = controller.state.sticks[stick_index];
-            let needs_sample = self
-                .rate
-                .get(&slot)
-                .is_none_or(|state| state.motion_timestamp_us != Some(timestamp_us));
-            let target_rate_dps = if needs_sample {
-                let rate = if use_filtered_imu {
-                    self.tracker
-                        .sample_rate(slot, controller.state.orientation, timestamp_us)
-                        .map(|[yaw, pitch]| [-yaw, -pitch])
-                } else {
-                    self.raw_sample(controller)
-                };
-                Some(rate.unwrap_or([0.0; 2]).map(f32::to_degrees))
-            } else {
-                None
-            };
+        self.slots.retain(|slot, state| {
+            state.fused == use_filtered_imu
+                && controllers
+                    .iter()
+                    .any(|pad| pad.state.connected && pad.slot == *slot && pad.mac == state.mac)
+        });
+        for controller in controllers.iter_mut().filter(|pad| pad.state.connected) {
             let state = self
-                .rate
-                .entry(slot)
-                .or_insert_with(|| StickRateRuntime::new(now));
-            state.observe_report(timestamp_us, target_rate_dps, now);
-            let rate_dps = state.tick(now);
-            let offset = [
-                rate_to_stick_offset(rate_dps[0], options.sensitivity_x),
-                rate_to_stick_offset(rate_dps[1], options.sensitivity_y),
-            ];
+                .slots
+                .entry(controller.slot)
+                .or_insert_with(|| StickSlot {
+                    mac: controller.mac,
+                    fused: use_filtered_imu,
+                    timestamp: None,
+                    pose: None,
+                    offset: [0.0; 2],
+                    last_sample_at: now,
+                });
+            let physical = controller.state.sticks[stick_index];
+            let offset = state.sample(controller, options, now);
             let mut output = [0.0_f32; 2];
             for axis in 0..2 {
                 let signed = physical[axis] * 2.0 - 1.0;
@@ -207,30 +184,6 @@ impl GyroStick {
             }
             controller.state.sticks[stick_index] = output;
         }
-        self.tracker.retain_slots(&active);
-        self.raw_timestamps.retain(|slot, _| active.contains(slot));
-        self.rate.retain(|slot, _| active.contains(slot));
-        self.slot_macs.retain(|slot, _| active.contains(slot));
-    }
-
-    fn raw_sample(&mut self, controller: &ControllerInfo) -> Option<[f32; 2]> {
-        if controller.state.motion_timestamp_us == 0 {
-            self.raw_timestamps.remove(&controller.slot);
-            return None;
-        }
-        let now = controller.state.motion_timestamp_us % MOTION_TIMESTAMP_WRAP_US;
-        let previous = self.raw_timestamps.insert(controller.slot, now)?;
-        let dt_us = (now + MOTION_TIMESTAMP_WRAP_US - previous) % MOTION_TIMESTAMP_WRAP_US;
-        if dt_us == 0 || dt_us > MAX_MOTION_DT_US {
-            return None;
-        }
-        Some([
-            // Match the original raw stick axes: horizontal gyro is
-            // inverted for the Pro Controller sensor orientation, vertical
-            // is not.
-            -controller.state.gyro[2],
-            -controller.state.gyro[1],
-        ])
     }
 }
 
@@ -336,20 +289,6 @@ impl PoseTracker {
     fn sample(&mut self, slot: u8, orientation: [f32; 4], timestamp_us: u64) -> Option<[f32; 2]> {
         self.sample_with_interval(slot, orientation, timestamp_us)
             .map(|(delta, dt)| apply_dead_zone(delta, dt))
-    }
-
-    /// Derive local yaw/pitch angular velocity from adjacent fused poses.
-    fn sample_rate(
-        &mut self,
-        slot: u8,
-        orientation: [f32; 4],
-        timestamp_us: u64,
-    ) -> Option<[f32; 2]> {
-        let (delta, dt_seconds) = self.sample_with_interval(slot, orientation, timestamp_us)?;
-        if dt_seconds <= 0.0 {
-            return Some([0.0; 2]);
-        }
-        Some(delta.map(|value| value / dt_seconds))
     }
 
     fn sample_with_interval(
@@ -643,10 +582,26 @@ mod tests {
     }
 
     #[test]
-    fn irori_style_mapping_uses_180_dps_as_full_stick_reference() {
-        assert!((rate_to_stick_offset(180.0, STICK_SENSITIVITY_REFERENCE) - 1.0).abs() < 1e-6);
-        assert!((rate_to_stick_offset(-180.0, STICK_SENSITIVITY_REFERENCE) + 1.0).abs() < 1e-6);
-        assert!((rate_to_stick_offset(180.0, 40.0) - 0.628_32).abs() < 1e-4);
+    fn direct_gain_maps_both_axes() {
+        let mut pad = motion_controller(0, 5000, [0.0, -0.2, 0.4]);
+        let mut stick = GyroStick::default();
+        let options = GyroStickOptions {
+            sensitivity_x: 1.15,
+            sensitivity_y: 1.15,
+            reduction: 1.0,
+        };
+        for timestamp in [5000, 10000] {
+            pad.state.motion_timestamp_us = timestamp;
+            pad.state.sticks[1] = [0.5; 2];
+            stick.apply(
+                std::slice::from_mut(&mut pad),
+                StickTarget::Right,
+                false,
+                options,
+            );
+        }
+        assert!((pad.state.sticks[1][0] - 0.27).abs() < 1e-6);
+        assert!((pad.state.sticks[1][1] - 0.615).abs() < 1e-6);
     }
 
     #[test]
@@ -667,10 +622,7 @@ mod tests {
         slow.state.motion_timestamp_us = 35_000;
         let mut controllers = [fast, slow];
         stick.apply(&mut controllers, StickTarget::Right, false, options);
-        let rate = 1.0_f32.to_degrees();
-        let base =
-            rate / STICK_MAX_RATE_DPS * (options.sensitivity_x / STICK_SENSITIVITY_REFERENCE) / 2.0;
-        let expected_x = 0.5 - base;
+        let expected_x = 0.4;
         let fast_x = expected_x;
         let slow_x = expected_x;
         assert!((controllers[0].state.sticks[1][0] - fast_x).abs() < 1e-6);
@@ -683,22 +635,31 @@ mod tests {
     #[test]
     fn angular_rate_sample_is_held_between_reports_and_cleared_when_stale() {
         let start = Instant::now();
-        let mut runtime = StickRateRuntime::new(start);
-        runtime.observe_report(5_000, Some([90.0, -45.0]), start);
-        let first = runtime.tick(start + Duration::from_millis(1));
-        assert_eq!(first, [90.0, -45.0]);
-        assert_eq!(runtime.tick(start + Duration::from_millis(2)), first);
-
-        runtime.observe_report(
-            15_000,
-            Some([90.0, -45.0]),
-            start + Duration::from_millis(10),
-        );
-        let second = runtime.tick(start + Duration::from_millis(11));
-        assert_eq!(second, [90.0, -45.0]);
-
-        let stale = runtime.tick(start + Duration::from_millis(50));
-        assert_eq!(stale, [0.0, 0.0]);
+        let mut stick = GyroStick::default();
+        let mut pad = motion_controller(0, MOTION_TIMESTAMP_WRAP_US - 5000, [0.0, 0.0, 1.0]);
+        let mut run = |pad: &mut ControllerInfo, ms| {
+            pad.state.sticks[1] = [0.5; 2];
+            stick.apply_at(
+                std::slice::from_mut(pad),
+                StickTarget::Right,
+                false,
+                GyroStickOptions::default(),
+                start + Duration::from_millis(ms),
+            );
+            pad.state.sticks[1][0]
+        };
+        assert_eq!(run(&mut pad, 0), 0.5);
+        pad.state.motion_timestamp_us = 5000;
+        assert_eq!(run(&mut pad, 10), 0.4);
+        pad.state.gyro[2] = -1.0;
+        assert_eq!(run(&mut pad, 39), 0.4);
+        assert_eq!(run(&mut pad, 40), 0.5);
+        pad.state.motion_timestamp_us += 5000;
+        assert_eq!(run(&mut pad, 41), 0.6);
+        pad.mac[0] ^= 1;
+        assert_eq!(run(&mut pad, 42), 0.5);
+        pad.state.motion_timestamp_us += MAX_MOTION_DT_US + 1;
+        assert_eq!(run(&mut pad, 43), 0.5);
     }
 
     #[test]
@@ -920,17 +881,8 @@ mod tests {
         // Raw angular velocity drives the selected stick's two axes.
         assert!((controller.state.sticks[0][0] - 0.5).abs() < 1e-6);
         assert!((controller.state.sticks[0][1] - 0.5).abs() < 1e-6);
-        let rate_x = -4.0_f32.to_degrees();
-        let rate_y = 2.0_f32.to_degrees();
-        let expected_x = (0.5
-            + (rate_x / STICK_MAX_RATE_DPS
-                * (GyroStickOptions::default().sensitivity_x / STICK_SENSITIVITY_REFERENCE))
-                / 2.0)
-            .clamp(0.0, 1.0);
-        let expected_y = 0.5
-            + (rate_y / STICK_MAX_RATE_DPS
-                * (GyroStickOptions::default().sensitivity_y / STICK_SENSITIVITY_REFERENCE))
-                / 2.0;
+        let expected_x = 0.1;
+        let expected_y = 0.55;
         assert!((controller.state.sticks[1][0] - expected_x).abs() < 1e-6);
         assert!((controller.state.sticks[1][1] - expected_y).abs() < 1e-6);
 
@@ -953,12 +905,7 @@ mod tests {
             false,
             GyroStickOptions::default(),
         );
-        let expected_x = (((0.5 / 1.5)
-            - 4.0_f32.to_degrees() / STICK_MAX_RATE_DPS
-                * (GyroStickOptions::default().sensitivity_x / STICK_SENSITIVITY_REFERENCE))
-            .clamp(-1.0, 1.0)
-            + 1.0)
-            / 2.0;
+        let expected_x = (0.5 / 1.5 - 0.8 + 1.0) / 2.0;
         assert!((controller.state.sticks[1][0] - expected_x).abs() < 1e-4);
         assert!(controller.state.sticks[1][1] > 0.5);
     }
@@ -969,8 +916,8 @@ mod tests {
         controller.state.sticks = [[0.5, 0.5], [0.5, 0.5]];
         let mut stick = GyroStick::default();
         let options = GyroStickOptions {
-            sensitivity_x: 3.3,
-            sensitivity_y: -3.3,
+            sensitivity_x: 0.0165,
+            sensitivity_y: -0.0165,
             reduction: 1.5,
         };
         stick.apply(
@@ -987,8 +934,7 @@ mod tests {
             false,
             options,
         );
-        let filtered_rate = 0.5_f32.to_degrees();
-        let offset = filtered_rate / STICK_MAX_RATE_DPS * (3.3 / STICK_SENSITIVITY_REFERENCE);
+        let offset = 0.5 * 0.0165;
         let expected_x = 0.5 - offset / 2.0;
         let expected_y = 0.5 + offset / 2.0;
         assert!((controller.state.sticks[1][0] - expected_x).abs() < 1e-6);
@@ -998,8 +944,8 @@ mod tests {
     #[test]
     fn raw_and_filtered_gyro_stick_share_radian_scale() {
         let options = GyroStickOptions {
-            sensitivity_x: 40.0,
-            sensitivity_y: 10.0,
+            sensitivity_x: 0.2,
+            sensitivity_y: 0.05,
             reduction: 1.5,
         };
         let mut raw_controller = motion_controller(0, 30_000, [0.0, 0.0, 0.0]);
@@ -1043,11 +989,7 @@ mod tests {
             options,
             start + Duration::from_millis(20),
         );
-        let filtered_rate = (0.02_f32 / 0.015).to_degrees();
-        let expected = 0.5
-            - (filtered_rate / STICK_MAX_RATE_DPS
-                * (options.sensitivity_x / STICK_SENSITIVITY_REFERENCE))
-                / 2.0;
+        let expected = 0.5 - (0.02 / 0.015) * options.sensitivity_x / 2.0;
         assert!((raw_controller.state.sticks[1][0] - expected).abs() < 1e-3);
         assert!((filtered_controller.state.sticks[1][0] - expected).abs() < 1e-3);
         assert_eq!(raw_controller.state.sticks[1][1], 0.5);
@@ -1057,8 +999,8 @@ mod tests {
     #[test]
     fn fused_rate_mapping_is_independent_of_report_interval() {
         let options = GyroStickOptions {
-            sensitivity_x: 2.0,
-            sensitivity_y: 2.0,
+            sensitivity_x: 0.01,
+            sensitivity_y: 0.01,
             ..GyroStickOptions::default()
         };
         let mut fast = controller(0, true, 5_000, 0.0);
@@ -1088,10 +1030,7 @@ mod tests {
             options,
             start + Duration::from_millis(20),
         );
-        let rate = 1.0_f32.to_degrees();
-        let expected = 0.5
-            - (rate / STICK_MAX_RATE_DPS * (options.sensitivity_x / STICK_SENSITIVITY_REFERENCE))
-                / 2.0;
+        let expected = 0.495;
         assert!(
             (controllers[0].state.sticks[1][0] - expected).abs() < 5e-5,
             "actual={} expected={expected}",
@@ -1109,8 +1048,8 @@ mod tests {
         let mut controller = controller(0, true, 5_000, 0.0);
         controller.state.sticks = [[0.5, 0.5], [0.5, 0.5]];
         let options = GyroStickOptions {
-            sensitivity_x: 3.3,
-            sensitivity_y: -3.3,
+            sensitivity_x: 0.0165,
+            sensitivity_y: -0.0165,
             reduction: 1.5,
         };
         let mut stick = GyroStick::default();
@@ -1131,10 +1070,7 @@ mod tests {
             options,
             start + Duration::from_millis(20),
         );
-        let rate = (0.05_f32 / 0.010).to_degrees();
-        let expected_x = 0.5
-            - (rate / STICK_MAX_RATE_DPS * (options.sensitivity_x / STICK_SENSITIVITY_REFERENCE))
-                / 2.0;
+        let expected_x = 0.5 - (0.05 / 0.010) * options.sensitivity_x / 2.0;
         assert!((controller.state.sticks[1][0] - expected_x).abs() < 1e-3);
         assert!((controller.state.sticks[1][1] - 0.5).abs() < 1e-6);
     }
